@@ -47,6 +47,18 @@ static RPCHelpMan getwalletinfo()
                         {RPCResult::Type::BOOL, "pq_group_authentication_pending", "MercaWeave accounting requires authentication"},
                         {RPCResult::Type::BOOL, "pq_group_catchup_pending", "MercaWeave transaction recovery is incomplete"},
                         {RPCResult::Type::STR, "pq_group_catchup_error", "Recovery limitation, or empty string"},
+                        {RPCResult::Type::OBJ, "pq_capabilities", "Native post-quantum wallet capabilities",
+                        {
+                            {RPCResult::Type::STR, "signature_algorithm", "Native PQ signature algorithm"},
+                            {RPCResult::Type::NUM, "default_witness_version", "Default native PQ address witness version"},
+                            {RPCResult::Type::BOOL, "native_wallet_initialized", "Whether native PQ derivation state exists"},
+                            {RPCResult::Type::BOOL, "locked", "Whether the wallet is currently locked"},
+                            {RPCResult::Type::BOOL, "standard_pq_available", "Whether native Standard PQ derivation capability exists, including locked encrypted wallets"},
+                            {RPCResult::Type::BOOL, "mercaweave_active", "Whether MercaWeave execution is active"},
+                            {RPCResult::Type::BOOL, "mercaweave_available", "Whether native grouped PQ capability exists under current activation conditions"},
+                            {RPCResult::Type::BOOL, "standard_pq_requires_unlock", "Whether available Standard PQ capability requires unlocking"},
+                            {RPCResult::Type::BOOL, "mercaweave_requires_unlock", "Whether available MercaWeave capability requires unlocking"},
+                        }},
                         {RPCResult::Type::NUM, "txcount", "the total number of transactions in the wallet"},
                         {RPCResult::Type::NUM, "keypoolsize", "how many new keys are pre-generated (only counts external keys)"},
                         {RPCResult::Type::NUM, "keypoolsize_hd_internal", /*optional=*/true, "how many new keys are pre-generated for internal use (used for change outputs, only appears if the wallet is using this feature, otherwise external keys are used)"},
@@ -95,6 +107,26 @@ static RPCHelpMan getwalletinfo()
     obj.pushKV("pq_group_authentication_pending", pwallet->PQGroupAuthenticationPending());
     obj.pushKV("pq_group_catchup_pending", pwallet->PQGroupCatchupPending());
     obj.pushKV("pq_group_catchup_error", pwallet->PQGroupCatchupError());
+
+    const bool pq_locked = pwallet->IsLocked();
+    const bool standard_pq_available =
+        !pwallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) &&
+        pwallet->CanGetAddresses();
+    const bool mercaweave_active = pwallet->MercaWeaveActive();
+    const bool mercaweave_available = standard_pq_available && mercaweave_active;
+
+    UniValue pq_capabilities(UniValue::VOBJ);
+    pq_capabilities.pushKV("signature_algorithm", "ML-DSA-65");
+    pq_capabilities.pushKV("default_witness_version", 2);
+    pq_capabilities.pushKV("native_wallet_initialized", pwallet->HasMercaturaPQState());
+    pq_capabilities.pushKV("locked", pq_locked);
+    pq_capabilities.pushKV("standard_pq_available", standard_pq_available);
+    pq_capabilities.pushKV("mercaweave_active", mercaweave_active);
+    pq_capabilities.pushKV("mercaweave_available", mercaweave_available);
+    pq_capabilities.pushKV("standard_pq_requires_unlock", standard_pq_available && pq_locked);
+    pq_capabilities.pushKV("mercaweave_requires_unlock", mercaweave_available && pq_locked);
+    obj.pushKV("pq_capabilities", std::move(pq_capabilities));
+
     obj.pushKV("txcount", pwallet->mapWallet.size());
     obj.pushKV("keypoolsize", kpExternalSize);
     obj.pushKV("keypoolsize_hd_internal", pwallet->GetKeyPoolSize() - kpExternalSize);

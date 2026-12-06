@@ -16,6 +16,24 @@ class MercaturaWalletEncryptionTest(BitcoinTestFramework):
         self.setup_clean_chain = True
         self.uses_wallet = True
 
+    def assert_pq_capabilities(self, wallet, locked=False,
+                               available=True, initialized=True):
+        expected = {
+            "signature_algorithm": "ML-DSA-65",
+            "default_witness_version": 2,
+            "native_wallet_initialized": initialized,
+            "locked": locked,
+            "standard_pq_available": available,
+            "mercaweave_active": False,
+            "mercaweave_available": False,
+            "standard_pq_requires_unlock": available and locked,
+            "mercaweave_requires_unlock": False,
+        }
+        actual = wallet.getwalletinfo()["pq_capabilities"]
+        assert_equal(actual, expected)
+        for key, value in expected.items():
+            assert_equal(type(actual[key]), type(value))
+
     def mine_blocks_batched(self, node, count, address, batch_size=10):
         """Mine MercaHash regtest blocks in bounded RPC batches."""
         hashes = []
@@ -43,6 +61,24 @@ class MercaturaWalletEncryptionTest(BitcoinTestFramework):
         )
 
         wallet = node.get_wallet_rpc("encrypted")
+
+        self.assert_pq_capabilities(wallet)
+
+        self.log.info("Checking blank and watch-only capabilities")
+        node.createwallet(wallet_name="pq_blank", blank=True)
+        blank = node.get_wallet_rpc("pq_blank")
+        self.assert_pq_capabilities(
+            blank, available=False, initialized=False
+        )
+
+        node.createwallet(
+            wallet_name="pq_watch_only",
+            disable_private_keys=True,
+        )
+        watch_only = node.get_wallet_rpc("pq_watch_only")
+        self.assert_pq_capabilities(
+            watch_only, available=False, initialized=False
+        )
 
         funding_address = wallet.getnewaddress()
         assert funding_address.startswith("mcrt1z")
@@ -76,6 +112,7 @@ class MercaturaWalletEncryptionTest(BitcoinTestFramework):
         wallet_info = wallet.getwalletinfo()
         assert "unlocked_until" in wallet_info
         assert_equal(wallet_info["unlocked_until"], 0)
+        self.assert_pq_capabilities(wallet, locked=True)
 
         self.log.info("Verifying locked wallet cannot sign")
         assert_raises_rpc_error(
@@ -91,6 +128,7 @@ class MercaturaWalletEncryptionTest(BitcoinTestFramework):
 
         wallet_info = wallet.getwalletinfo()
         assert wallet_info["unlocked_until"] > 0
+        self.assert_pq_capabilities(wallet)
 
         self.log.info("Spending 1.00 MCA from unlocked PQ wallet")
         txid = wallet.sendtoaddress(
@@ -105,6 +143,7 @@ class MercaturaWalletEncryptionTest(BitcoinTestFramework):
 
         wallet_info = wallet.getwalletinfo()
         assert_equal(wallet_info["unlocked_until"], 0)
+        self.assert_pq_capabilities(wallet, locked=True)
 
         self.log.info("Mining transaction confirmation")
         mining_address = receiver.getnewaddress()
@@ -134,6 +173,7 @@ class MercaturaWalletEncryptionTest(BitcoinTestFramework):
 
         wallet_info = wallet.getwalletinfo()
         assert_equal(wallet_info["unlocked_until"], 0)
+        self.assert_pq_capabilities(wallet, locked=True)
 
         balance_after_restart = wallet.getbalance()
 
