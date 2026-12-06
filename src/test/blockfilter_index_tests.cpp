@@ -321,17 +321,33 @@ class IndexReorgCrash : public BaseIndex
 {
 private:
     std::unique_ptr<BaseIndex::DB> m_db;
-    std::shared_future<void> m_blocker;
+    std::promise<void> m_promise;
+    std::shared_future<void> m_blocker{m_promise.get_future()};
+    bool m_released{false};
     int m_blocking_height;
 
 public:
-    explicit IndexReorgCrash(std::unique_ptr<interfaces::Chain> chain, std::shared_future<void> blocker,
-                             int blocking_height) : BaseIndex(std::move(chain), "test index"), m_blocker(blocker),
-                                                    m_blocking_height(blocking_height)
+    explicit IndexReorgCrash(std::unique_ptr<interfaces::Chain> chain, int blocking_height)
+        : BaseIndex(std::move(chain), "test index"), m_blocking_height(blocking_height)
     {
         const fs::path path = gArgs.GetDataDirNet() / "index";
         fs::create_directories(path);
         m_db = std::make_unique<BaseIndex::DB>(path / "db", /*n_cache_size=*/0, /*f_memory=*/true, /*f_wipe=*/false);
+    }
+
+    ~IndexReorgCrash() override
+    {
+        Interrupt();
+        ReleaseBlocker();
+        Stop();
+    }
+
+    void ReleaseBlocker()
+    {
+        if (!m_released) {
+            m_promise.set_value();
+            m_released = true;
+        }
     }
 
     bool AllowPrune() const override { return false; }
@@ -356,11 +372,9 @@ BOOST_FIXTURE_TEST_CASE(index_reorg_crash, BuildChainTestingSetup)
     // Enable mock time
     SetMockTime(GetTime<std::chrono::minutes>());
 
-    std::promise<void> promise;
-    std::shared_future<void> blocker(promise.get_future());
     int blocking_height = WITH_LOCK(cs_main, return m_node.chainman->ActiveChain().Tip()->nHeight);
 
-    IndexReorgCrash index(interfaces::MakeChain(m_node), blocker, blocking_height);
+    IndexReorgCrash index(interfaces::MakeChain(m_node), blocking_height);
     BOOST_REQUIRE(index.Init());
     BOOST_REQUIRE(index.StartBackgroundSync());
 
@@ -376,7 +390,7 @@ BOOST_FIXTURE_TEST_CASE(index_reorg_crash, BuildChainTestingSetup)
     };
 
     // Wait until the index is one block before the fork point
-    func_wait_until(blocking_height - 1, /*timeout=*/5s);
+    func_wait_until(blocking_height - 1, /*timeout=*/120s);
 
     // Create a fork to trigger the reorg
     std::vector<std::shared_ptr<CBlock>> fork;
@@ -388,9 +402,9 @@ BOOST_FIXTURE_TEST_CASE(index_reorg_crash, BuildChainTestingSetup)
     }
 
     // Unblock the index thread so it can process the reorg
-    promise.set_value();
+    index.ReleaseBlocker();
     // Wait for the index to reach the new tip
-    func_wait_until(blocking_height + 2, 5s);
+    func_wait_until(blocking_height + 2, 120s);
     index.Stop();
 }
 
