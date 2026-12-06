@@ -24,6 +24,7 @@
 #include <test/util/common.h>
 #include <test/util/setup_common.h>
 #include <univalue.h>
+#include <util/string.h>
 #include <util/time.h>
 
 #include <algorithm>
@@ -208,9 +209,9 @@ BOOST_AUTO_TEST_CASE(mercatura_emission_info)
         BOOST_CHECK_EQUAL(params["fraction_bits"].getInt<int>(),
                           Q48_FRACTION_BITS);
         BOOST_CHECK_EQUAL(params["d_plus_q48"].get_str(),
-                          std::to_string(MERCATURA_D_PLUS_Q48));
+                          util::ToString(MERCATURA_D_PLUS_Q48));
         BOOST_CHECK_EQUAL(params["d_minus_q48"].get_str(),
-                          std::to_string(MERCATURA_D_MINUS_Q48));
+                          util::ToString(MERCATURA_D_MINUS_Q48));
 
         return info;
     };
@@ -251,9 +252,9 @@ BOOST_AUTO_TEST_CASE(mercatura_emission_info)
                           state.subsidy);
         BOOST_CHECK(!info["current"]["controller_initialized"].get_bool());
         BOOST_CHECK_EQUAL(controller["s_q48"].get_str(),
-                          std::to_string(state.s_q48));
+                          util::ToString(state.s_q48));
         BOOST_CHECK_EQUAL(controller["l_q48"].get_str(),
-                          std::to_string(state.l_q48));
+                          util::ToString(state.l_q48));
         BOOST_CHECK(controller["q_q48"].isNull());
         BOOST_CHECK(controller["r_q48"].isNull());
 
@@ -263,9 +264,9 @@ BOOST_AUTO_TEST_CASE(mercatura_emission_info)
             BOOST_CHECK_EQUAL(info["next"]["subsidy"].getInt<CAmount>(),
                               MERCATURA_BOOTSTRAP_EDGE_SUBSIDY);
             BOOST_CHECK_EQUAL(controller["next_q_q48"].get_str(),
-                              std::to_string(MERCATURA_LN_EDGE_SUBSIDY_Q48));
+                              util::ToString(MERCATURA_LN_EDGE_SUBSIDY_Q48));
             BOOST_CHECK_EQUAL(controller["next_r_q48"].get_str(),
-                              std::to_string(MERCATURA_LN_EDGE_SUBSIDY_Q48));
+                              util::ToString(MERCATURA_LN_EDGE_SUBSIDY_Q48));
             BOOST_CHECK_EQUAL(info["bootstrap"]["remaining_blocks"].getInt<int>(), 0);
         } else {
             BOOST_CHECK_EQUAL(info["next"]["phase"].get_str(), "bootstrap");
@@ -301,13 +302,13 @@ BOOST_AUTO_TEST_CASE(mercatura_emission_info)
         BOOST_CHECK_EQUAL(info["current"]["subsidy"].getInt<CAmount>(),
                           state.subsidy);
         BOOST_CHECK_EQUAL(controller["q_q48"].get_str(),
-                          std::to_string(log_state));
+                          util::ToString(log_state));
         BOOST_CHECK_EQUAL(controller["r_q48"].get_str(),
-                          std::to_string(log_state));
+                          util::ToString(log_state));
         BOOST_CHECK_EQUAL(controller["next_q_q48"].get_str(),
-                          std::to_string(log_state));
+                          util::ToString(log_state));
         BOOST_CHECK_EQUAL(controller["next_r_q48"].get_str(),
-                          std::to_string(log_state));
+                          util::ToString(log_state));
 
         for (const char* section : {"current", "next"}) {
             BOOST_CHECK_EQUAL(info[section]["at_floor"].get_bool(),

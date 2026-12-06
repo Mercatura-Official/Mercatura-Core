@@ -6,6 +6,7 @@
 #include <primitives/block.h>
 #include <rpc/block_validation_catcher.h>
 #include <test/util/setup_common.h>
+#include <util/string.h>
 #include <util/task_runner.h>
 #include <validation.h>
 
@@ -78,7 +79,7 @@ BOOST_AUTO_TEST_CASE(concurrent_publication_and_coherent_snapshots)
     std::vector<std::thread> threads;
     for (int i=0;i<writers;++i) threads.emplace_back([&,i] {
         BlockValidationState state;
-        state.Invalid(BlockValidationResult::BLOCK_CONSENSUS,"writer-"+std::to_string(i),"complete-"+std::to_string(i));
+        state.Invalid(BlockValidationResult::BLOCK_CONSENSUS,"writer-"+util::ToString(i),"complete-"+util::ToString(i));
         start.arrive_and_wait();
         for (int j=0;j<200;++j) signals.BlockChecked(block,state);
         ++completed;

@@ -71,4 +71,4 @@ public:
     bool hasAssumedValidChain() override { return m_inner.hasAssumedValidChain(); }
 };
 }
-#endif
+#endif // BITCOIN_WALLET_TEST_RECOVERY_CHAIN_H

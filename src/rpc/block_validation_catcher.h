@@ -20,7 +20,7 @@ class SubmitBlockStateCatcher final : public CValidationInterface {
     mutable Mutex m_mutex;
     std::optional<BlockValidationState> m_state GUARDED_BY(m_mutex);
 
-    void BlockChecked(const std::shared_ptr<const CBlock>& block, const BlockValidationState& state) override
+    void BlockChecked(const std::shared_ptr<const CBlock>& block, const BlockValidationState& state) EXCLUSIVE_LOCKS_REQUIRED(!m_mutex) override
     {
         if (block != m_block) return;
         LOCK(m_mutex);
@@ -33,7 +33,7 @@ public:
     explicit SubmitBlockStateCatcher(std::shared_ptr<const CBlock> block) : m_block{std::move(block)} {}
 
     /** Leaf lock only: never call validation, registration or cs_main while held. */
-    std::optional<BlockValidationState> GetState() const
+    std::optional<BlockValidationState> GetState() const EXCLUSIVE_LOCKS_REQUIRED(!m_mutex)
     {
         LOCK(m_mutex);
         return m_state;

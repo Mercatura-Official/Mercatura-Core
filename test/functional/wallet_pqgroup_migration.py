@@ -110,6 +110,8 @@ os._exit(0)
         node.loadwallet("legacy")
         incoming = funding.sendtoaddress(second, 2)
         self.generatetoaddress(node, 2, mining)
+        self.wait_until(lambda: wallet.getwalletinfo()["accounting_complete"]
+                        and wallet.getwalletinfo()["scanning"] is False)
         self.wait_until(lambda: wallet.gettransaction(incoming)["confirmations"] == 2)
         node.unloadwallet("legacy")
         cursor_name = b"mercaturapqgroupcatchup"
@@ -121,7 +123,8 @@ os._exit(0)
             db.execute("UPDATE main SET value=? WHERE key=?", (certificate, monitor_key))
             db.execute("INSERT OR REPLACE INTO main VALUES (?, ?)", (cursor_key, old_cursor))
         node.loadwallet("legacy")
-        self.wait_until(lambda: not wallet.getwalletinfo()["pq_group_catchup_pending"])
+        self.wait_until(lambda: wallet.getwalletinfo()["accounting_complete"]
+                        and wallet.getwalletinfo()["scanning"] is False)
         assert wallet.gettransaction(incoming)["confirmations"] == 2
         node.unloadwallet("legacy")
         recovered = self.records("legacy")
@@ -139,7 +142,8 @@ os._exit(0)
         result = node.loadwallet("tx-recovery")
         assert result["warnings"]
         transaction_recovery = node.get_wallet_rpc("tx-recovery")
-        self.wait_until(lambda: not transaction_recovery.getwalletinfo()["pq_group_catchup_pending"])
+        self.wait_until(lambda: transaction_recovery.getwalletinfo()["accounting_complete"]
+                        and transaction_recovery.getwalletinfo()["scanning"] is False)
         assert transaction_recovery.getaddressinfo(second)["ismine"]
         assert transaction_recovery.gettransaction(incoming)["confirmations"] == 2
         outgoing = transaction_recovery.sendtoaddress(mining, 0.5)

@@ -13,6 +13,7 @@ class Phase2RPCTest(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 1
         self.setup_clean_chain = True
+        self.rpc_timeout = 120
         self.uses_wallet = True
         self.wallet_names = [False]
         self.extra_args = [["-mercaweaveheight=0", "-connect=0"]]
@@ -35,7 +36,10 @@ class Phase2RPCTest(BitcoinTestFramework):
         assert len(public) == len(private)
         assert all("xprv" not in entry for entry in public)
         assert all(("xprv" in entry) == entry["has_private"] for entry in private)
-        self.generatetoaddress(node, 101, native)
+        # Bound individual mining RPCs for slower CI platforms.
+        for _ in range(10):
+            self.generatetoaddress(node, 10, native)
+        self.generatetoaddress(node, 1, native)
         funding = sender.sendmany("", {address: Decimal("2.00") for address in groups + [native]})
         self.generatetoaddress(node, 1, native)
         coins = {c["address"]: {"txid": c["txid"], "vout": c["vout"]}

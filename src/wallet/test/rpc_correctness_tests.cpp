@@ -60,7 +60,7 @@ public:
     }
 };
 }
-BOOST_FIXTURE_TEST_SUITE(wallet_rpc_correctness, RPCWalletSetup)
+BOOST_FIXTURE_TEST_SUITE(rpc_correctness_tests, RPCWalletSetup)
 BOOST_AUTO_TEST_CASE(history_pagination)
 {
     auto w=Wallet();

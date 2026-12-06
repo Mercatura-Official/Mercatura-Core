@@ -83,13 +83,16 @@ class NativeAnalysisTest(BitcoinTestFramework):
             for source, final in ((signed, False), (finalized_psbt, True)):
                 bad = PSBT.from_base64(source)
                 key = PSBT_IN_FINAL_SCRIPTWITNESS if final else next(k for k in bad.i[0].map if isinstance(k, bytes) and k.endswith(b"\x02" if addresses[0] in native else b"\x04"))
-                value = bytearray(bad.i[0].map[key]); value[-1] ^= 1; bad.i[0].map[key] = bytes(value)
+                value = bytearray(bad.i[0].map[key])
+                value[-1] ^= 1
+                bad.i[0].map[key] = bytes(value)
                 result = n.analyzepsbt(bad.to_base64())
                 assert_equal(result["next"], "creator")
                 assert "error" in result
                 assert "estimated_fee_size" not in result
             bad = PSBT.from_base64(p)
-            bad.i[0].map.pop(PSBT_IN_WITNESS_UTXO, None); bad.i[0].map.pop(PSBT_IN_NON_WITNESS_UTXO, None)
+            bad.i[0].map.pop(PSBT_IN_WITNESS_UTXO, None)
+            bad.i[0].map.pop(PSBT_IN_NON_WITNESS_UTXO, None)
             result = n.analyzepsbt(bad.to_base64())
             assert_equal(result["next"], "updater")
             assert "fee" not in result and "estimated_fee_size" not in result

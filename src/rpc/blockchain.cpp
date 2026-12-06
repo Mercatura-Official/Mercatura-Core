@@ -52,6 +52,7 @@
 #include <util/check.h>
 #include <util/fs.h>
 #include <util/strencodings.h>
+#include <util/string.h>
 #include <util/syserror.h>
 #include <util/translation.h>
 #include <validation.h>
@@ -605,18 +606,18 @@ UniValue GetMcaEmissionInfo(const CBlockIndex& tip)
     UniValue controller(UniValue::VOBJ);
 
     if (state) {
-        controller.pushKV("s_q48", std::to_string(state->s_q48));
-        controller.pushKV("l_q48", std::to_string(state->l_q48));
+        controller.pushKV("s_q48", util::ToString(state->s_q48));
+        controller.pushKV("l_q48", util::ToString(state->l_q48));
 
         if (state->controller_initialized) {
-            controller.pushKV("q_q48", std::to_string(state->q_q48));
-            controller.pushKV("r_q48", std::to_string(state->r_q48));
+            controller.pushKV("q_q48", util::ToString(state->q_q48));
+            controller.pushKV("r_q48", util::ToString(state->r_q48));
         }
     }
 
     if (next->controller_initialized) {
-        controller.pushKV("next_q_q48", std::to_string(next->q_q48));
-        controller.pushKV("next_r_q48", std::to_string(next->r_q48));
+        controller.pushKV("next_q_q48", util::ToString(next->q_q48));
+        controller.pushKV("next_r_q48", util::ToString(next->r_q48));
     }
 
     result.pushKV("controller", std::move(controller));
@@ -635,9 +636,9 @@ UniValue GetMcaEmissionInfo(const CBlockIndex& tip)
     parameters.pushKV("controller_divisor",
                       MERCATURA_CONTROLLER_DIVISOR);
     parameters.pushKV("d_plus_q48",
-                      std::to_string(MERCATURA_D_PLUS_Q48));
+                      util::ToString(MERCATURA_D_PLUS_Q48));
     parameters.pushKV("d_minus_q48",
-                      std::to_string(MERCATURA_D_MINUS_Q48));
+                      util::ToString(MERCATURA_D_MINUS_Q48));
     parameters.pushKV("fraction_bits", Q48_FRACTION_BITS);
     result.pushKV("parameters", std::move(parameters));
 

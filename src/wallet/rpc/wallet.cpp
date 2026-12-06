@@ -612,7 +612,7 @@ RPCHelpMan simulaterawtransaction()
 
     // Ownership must be authenticated, but complete history is unnecessary:
     // every input below supplies its authoritative live or simulated prevout.
-    const auto is_mine = [&](const CTxOut& output) {
+    const auto is_mine = [&](const CTxOut& output) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet) {
         if (wallet.IsPQGroupPending(output.scriptPubKey)) {
             throw JSONRPCError(RPC_WALLET_ERROR, "MercaWeave ownership authentication pending; see getwalletinfo.");
         }

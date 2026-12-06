@@ -59,7 +59,9 @@ BOOST_AUTO_TEST_CASE(global_metadata_and_authorization)
         BOOST_REQUIRE_EQUAL(joined.m_proprietary.size(),1U);BOOST_CHECK(joined.m_proprietary.begin()->value==prop.value);
         for(size_t i=0;i<joined.inputs.size();++i) {
             const bool first=joined.tx->vin[i].prevout==a.tx->vin[0].prevout;
-            BOOST_CHECK(joined.inputs[i].unknown.at({0x80})==std::vector<unsigned char>{static_cast<unsigned char>(first?1:2)});
+            BOOST_REQUIRE_EQUAL(joined.inputs[i].unknown.size(), 1U);
+            BOOST_CHECK(joined.inputs[i].unknown.begin()->first == std::vector<unsigned char>{0x80});
+            BOOST_CHECK(joined.inputs[i].unknown.begin()->second == std::vector<unsigned char>{static_cast<unsigned char>(first ? 1 : 2)});
             BOOST_CHECK(joined.inputs[i].partial_sigs.empty());BOOST_CHECK(joined.inputs[i].final_script_sig.empty());
             BOOST_CHECK(joined.inputs[i].final_script_witness.IsNull());BOOST_CHECK(joined.inputs[i].m_tap_key_sig.empty());
             BOOST_CHECK(!GetMercaturaPQPSBTSignature(joined.inputs[i]));
@@ -67,7 +69,9 @@ BOOST_AUTO_TEST_CASE(global_metadata_and_authorization)
         }
         for(size_t i=0;i<joined.outputs.size();++i) {
             const auto id=static_cast<unsigned char>(joined.tx->vout[i].nValue);
-            BOOST_CHECK(joined.outputs[i].unknown.at({0x81})==std::vector<unsigned char>{id});
+            BOOST_REQUIRE_EQUAL(joined.outputs[i].unknown.size(), 1U);
+            BOOST_CHECK(joined.outputs[i].unknown.begin()->first == std::vector<unsigned char>{0x81});
+            BOOST_CHECK(joined.outputs[i].unknown.begin()->second == std::vector<unsigned char>{id});
             if(id==1)BOOST_CHECK(joined.outputs[i].m_proprietary.contains(prop));
         }
         PartiallySignedTransaction roundtrip;std::string error;BOOST_REQUIRE(DecodeBase64PSBT(roundtrip,Encode(joined),error));BOOST_CHECK(roundtrip.m_xpubs==joined.m_xpubs);
