@@ -48,6 +48,17 @@ static RPCHelpMan getwalletinfo()
                         {RPCResult::Type::BOOL, "pq_group_catchup_pending", "MercaWeave transaction recovery is incomplete"},
                         {RPCResult::Type::STR, "pq_group_catchup_error", "Recovery limitation, or empty string"},
                         {RPCResult::Type::BOOL, "accounting_complete", "Whether MercaWeave authentication and historical catch-up are complete; does not indicate general chain synchronization or ordinary rescan completion"},
+                        {RPCResult::Type::OBJ, "mercaweave_recovery", "Grouped ownership recovery status, independent of ordinary wallet synchronization",
+                        {
+                            {RPCResult::Type::STR, "status", "complete, authentication_pending, catchup_pending, catchup_in_progress, or catchup_error"},
+                            {RPCResult::Type::BOOL, "authentication_pending", "Whether grouped ownership requires authentication"},
+                            {RPCResult::Type::BOOL, "authentication_failed", "Whether a grouped metadata authentication failure is recorded in memory"},
+                            {RPCResult::Type::BOOL, "catchup_pending", "Whether historical recovery remains incomplete"},
+                            {RPCResult::Type::BOOL, "catchup_in_progress", "Whether the grouped historical recovery worker is executing"},
+                            {RPCResult::Type::STR_HEX, "checkpoint_hash", /*optional=*/true, "Stored recovery locator's leading block hash during authenticated pending recovery; may refer to a previous chain branch"},
+                            {RPCResult::Type::NUM, "checkpoint_height", /*optional=*/true, "Height of the stored checkpoint block, if known; not the current scan position"},
+                            {RPCResult::Type::STR, "error", "Recorded historical recovery error, or empty string; may remain present during a retry"},
+                        }},
                         {RPCResult::Type::OBJ, "pq_capabilities", "Native post-quantum wallet capabilities",
                         {
                             {RPCResult::Type::STR, "signature_algorithm", "Native PQ signature algorithm"},
@@ -109,6 +120,31 @@ static RPCHelpMan getwalletinfo()
     obj.pushKV("pq_group_catchup_pending", pwallet->PQGroupCatchupPending());
     obj.pushKV("pq_group_catchup_error", pwallet->PQGroupCatchupError());
     obj.pushKV("accounting_complete", IsWalletAccountingComplete(*pwallet));
+
+    const auto recovery = pwallet->GetPQGroupRecoverySnapshot();
+    const char* recovery_status = "complete";
+    if (recovery.authentication_pending) {
+        recovery_status = "authentication_pending";
+    } else if (recovery.catchup_in_progress) {
+        recovery_status = "catchup_in_progress";
+    } else if (recovery.catchup_pending) {
+        recovery_status = recovery.error.empty() ? "catchup_pending" : "catchup_error";
+    }
+
+    UniValue mercaweave_recovery(UniValue::VOBJ);
+    mercaweave_recovery.pushKV("status", recovery_status);
+    mercaweave_recovery.pushKV("authentication_pending", recovery.authentication_pending);
+    mercaweave_recovery.pushKV("authentication_failed", recovery.authentication_failed);
+    mercaweave_recovery.pushKV("catchup_pending", recovery.catchup_pending);
+    mercaweave_recovery.pushKV("catchup_in_progress", recovery.catchup_in_progress);
+    if (recovery.checkpoint_hash) {
+        mercaweave_recovery.pushKV("checkpoint_hash", recovery.checkpoint_hash->GetHex());
+    }
+    if (recovery.checkpoint_height) {
+        mercaweave_recovery.pushKV("checkpoint_height", *recovery.checkpoint_height);
+    }
+    mercaweave_recovery.pushKV("error", recovery.error);
+    obj.pushKV("mercaweave_recovery", std::move(mercaweave_recovery));
 
     const bool pq_locked = pwallet->IsLocked();
     const bool standard_pq_available =

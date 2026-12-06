@@ -397,6 +397,30 @@ std::string CWallet::PQGroupCatchupError() const
     return m_pq_group_catchup_error;
 }
 
+CWallet::PQGroupRecoverySnapshot CWallet::GetPQGroupRecoverySnapshot() const
+{
+    AssertLockHeld(cs_wallet);
+
+    PQGroupRecoverySnapshot snapshot;
+    snapshot.authentication_pending = m_pq_group_records.has_value() && !m_pq_group_verified;
+    snapshot.authentication_failed = m_pq_group_unlock_failed;
+    snapshot.catchup_pending = m_pq_group_catchup_pending;
+    snapshot.catchup_in_progress = m_pq_group_replaying;
+    snapshot.error = m_pq_group_catchup_error;
+
+    // The stored locator is a recovery boundary, not a live scan
+    // position or proof of membership in the current active chain.
+    if (snapshot.catchup_pending && !snapshot.authentication_pending &&
+        m_pq_group_verified && !m_pq_group_catchup_locator.IsNull()) {
+        snapshot.checkpoint_hash = m_pq_group_catchup_locator.vHave.front();
+        int height;
+        if (HaveChain() && chain().findBlock(*snapshot.checkpoint_hash, interfaces::FoundBlock().height(height))) {
+            snapshot.checkpoint_height = height;
+        }
+    }
+    return snapshot;
+}
+
 bool CWallet::IsPQGroupPending(const CScript& script) const
 {
     LOCK(cs_wallet);

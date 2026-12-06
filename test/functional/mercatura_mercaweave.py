@@ -430,13 +430,32 @@ class MercaWeaveTest(BitcoinTestFramework):
             db.execute("DELETE FROM main WHERE key=?", (keys[0],))
         node.loadwallet("restored")
         restored = node.get_wallet_rpc("restored")
+
+        def assert_authentication_failure(expected):
+            info = restored.getwalletinfo()
+            recovery = info["mercaweave_recovery"]
+            assert_equal(recovery["status"], "authentication_pending")
+            assert_equal(recovery["authentication_pending"], True)
+            assert_equal(recovery["authentication_failed"], expected)
+            assert_equal(recovery["catchup_pending"], True)
+            assert_equal(recovery["catchup_in_progress"], False)
+            assert_equal(recovery["error"], "")
+            assert_equal(info["accounting_complete"], False)
+            assert_equal(info["unlocked_until"], 0)
+            assert "checkpoint_hash" not in recovery
+            assert "checkpoint_height" not in recovery
+
+        assert_authentication_failure(False)
         assert_raises_rpc_error(-4, "PQ group metadata authentication failed", restored.walletpassphrase,
                                 "public functional-test password", 60)
         assert_equal(restored.getwalletinfo()["unlocked_until"], 0)
+        assert_authentication_failure(True)
         assert_raises_rpc_error(-4, "PQ group metadata authentication failed", restored.walletpassphrasechange,
                                 "public functional-test password", "replacement")
+        assert_authentication_failure(True)
         assert not restored.getaddressinfo(group0)["ismine"]
         assert_raises_rpc_error(-14, "passphrase entered was incorrect", restored.walletpassphrase, "wrong", 1)
+        assert_authentication_failure(False)
         self.log.info("Native MercaWeave activation, wallet, PSBT, mining and recovery passed")
 
 

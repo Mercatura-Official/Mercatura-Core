@@ -35,6 +35,41 @@ class RecoveryPruneTest(BitcoinTestFramework):
 
     def assert_accounting_complete(self, wallet, expected):
         info = wallet.getwalletinfo()
+        recovery = info["mercaweave_recovery"]
+        for field in (
+            "authentication_pending",
+            "authentication_failed",
+            "catchup_pending",
+            "catchup_in_progress",
+        ):
+            assert_equal(type(recovery[field]), bool)
+        assert_equal(recovery["authentication_pending"],
+                     info["pq_group_authentication_pending"])
+        assert_equal(recovery["catchup_pending"],
+                     info["pq_group_catchup_pending"])
+        assert_equal(recovery["error"], info["pq_group_catchup_error"])
+        assert_equal(recovery["authentication_failed"], False)
+
+        if recovery["authentication_pending"]:
+            status = "authentication_pending"
+        elif recovery["catchup_in_progress"]:
+            status = "catchup_in_progress"
+        elif recovery["catchup_pending"]:
+            status = "catchup_error" if recovery["error"] else "catchup_pending"
+        else:
+            status = "complete"
+        assert_equal(recovery["status"], status)
+
+        if expected or recovery["authentication_pending"]:
+            assert "checkpoint_hash" not in recovery
+            assert "checkpoint_height" not in recovery
+        if "checkpoint_hash" in recovery:
+            assert_equal(len(recovery["checkpoint_hash"]), 64)
+            int(recovery["checkpoint_hash"], 16)
+        if "checkpoint_height" in recovery:
+            assert "checkpoint_hash" in recovery
+            assert_equal(type(recovery["checkpoint_height"]), int)
+            assert recovery["checkpoint_height"] >= 0
         assert_equal(type(info["accounting_complete"]), bool)
         assert_equal(info["accounting_complete"], expected)
         assert_equal(

@@ -635,6 +635,20 @@ public:
     bool PQGroupCatchupPending() const;
     bool PQGroupUnlockFailed() const;
     std::string PQGroupCatchupError() const;
+
+    struct PQGroupRecoverySnapshot {
+        bool authentication_pending{false};
+        bool authentication_failed{false};
+        bool catchup_pending{false};
+        bool catchup_in_progress{false};
+        std::optional<uint256> checkpoint_hash;
+        std::optional<int> checkpoint_height;
+        std::string error;
+    };
+
+    //! Read-only snapshot of grouped ownership recovery.
+    PQGroupRecoverySnapshot GetPQGroupRecoverySnapshot() const
+        EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     void CatchUpPQGroups();
     std::vector<CScript> GetPQGroupScripts() const;
     std::optional<mercaweave::Sizes> EstimatePQGroupTransaction(const CTransaction&,

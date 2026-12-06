@@ -240,11 +240,62 @@ BOOST_AUTO_TEST_CASE(concurrent_batches_faults_restart_and_midbatch_reorg)
     auto cursor=[&](CWallet& w) {
         CBlockLocator loc;WalletBatch(w.GetDatabase()).ReadPQGroupCatchup(loc);return loc;
     };
+    // Query the actual RPC while recovery is paused at controlled boundaries.
+    auto check_recovery = [&](const std::shared_ptr<CWallet>& w,
+                              const std::string& status,
+                              const CBlockLocator& checkpoint) {
+        WalletContext context;
+        context.chain = &chain;
+        context.args = &m_args;
+        { LOCK(context.wallets_mutex); context.wallets.push_back(w); }
+        JSONRPCRequest req;
+        req.context = &context;
+        req.strMethod = "getwalletinfo";
+        req.params = UniValue{UniValue::VARR};
+        const auto info = table.execute(req);
+        const auto& recovery = info["mercaweave_recovery"];
+        BOOST_REQUIRE(recovery.isObject());
+        BOOST_CHECK_EQUAL(recovery["status"].get_str(), status);
+        BOOST_CHECK_EQUAL(recovery["authentication_pending"].get_bool(),
+                          status == "authentication_pending");
+        BOOST_CHECK(!recovery["authentication_failed"].get_bool());
+        BOOST_CHECK_EQUAL(recovery["catchup_pending"].get_bool(),
+                          status != "complete");
+        BOOST_CHECK_EQUAL(recovery["catchup_in_progress"].get_bool(),
+                          status == "catchup_in_progress");
+        BOOST_CHECK_EQUAL(info["accounting_complete"].get_bool(),
+                          status == "complete");
+        BOOST_CHECK_EQUAL(recovery["authentication_pending"].get_bool(),
+                          info["pq_group_authentication_pending"].get_bool());
+        BOOST_CHECK_EQUAL(recovery["catchup_pending"].get_bool(),
+                          info["pq_group_catchup_pending"].get_bool());
+        BOOST_CHECK_EQUAL(recovery["error"].get_str(),
+                          info["pq_group_catchup_error"].get_str());
+        if (status == "catchup_error") {
+            BOOST_CHECK(!recovery["error"].get_str().empty());
+        } else if (status != "catchup_in_progress") {
+            BOOST_CHECK(recovery["error"].get_str().empty());
+        }
+        if (checkpoint.IsNull() || status == "complete" ||
+            status == "authentication_pending") {
+            BOOST_CHECK(!recovery.exists("checkpoint_hash"));
+            BOOST_CHECK(!recovery.exists("checkpoint_height"));
+        } else {
+            BOOST_CHECK_EQUAL(recovery["checkpoint_hash"].get_str(),
+                              checkpoint.vHave.front().GetHex());
+            int height{-1};
+            BOOST_REQUIRE(chain.findBlock(checkpoint.vHave.front(),
+                                          interfaces::FoundBlock().height(height)));
+            BOOST_CHECK_EQUAL(recovery["checkpoint_height"].getInt<int>(), height);
+        }
+    };
+
     // Inclusive batches overlap at the persisted boundary: [0,127],
     // [127,254], [254,260]. Real funded receipts straddle 127/128/129.
     for(int pause_height:{126,127,128,254,255,256}) {
         const auto path=m_path_root/fs::u8path(strprintf("fault-%u",serial++));
         auto w=load(path,true);
+        check_recovery(w, "authentication_pending", cursor(*w));
         query(w,false,expected);
         BOOST_REQUIRE(w->Unlock(pass));BOOST_REQUIRE(w->Lock());
         BOOST_REQUIRE(!w->PQGroupAuthenticationPending());BOOST_REQUIRE(w->PQGroupCatchupPending());
@@ -252,6 +303,7 @@ BOOST_AUTO_TEST_CASE(concurrent_batches_faults_restart_and_midbatch_reorg)
         if(pause_height>=128) w->CatchUpPQGroups();
         if(pause_height>=255) w->CatchUpPQGroups();
         const auto before=cursor(*w);
+        check_recovery(w, "catchup_pending", before);
         Gate gate;std::atomic<bool> once{false};
         chain.before_read=[&](const uint256& hash,const interfaces::FoundBlock&) {
             if(hash==chain.getBlockHash(pause_height) && !once.exchange(true)) { gate.Pause();if(pause_height==128) BOOST_CHECK(m_interrupt()); else w->AbortRescan(); }
@@ -259,11 +311,15 @@ BOOST_AUTO_TEST_CASE(concurrent_batches_faults_restart_and_midbatch_reorg)
         auto recovery=std::async(std::launch::async,[&]{w->CatchUpPQGroups();});
         ReleaseGate release{gate};
         const bool entered=gate.Wait();
-        if(entered) query(w,false,expected); // Four concurrent clients during the real worker.
+        if(entered) {
+            check_recovery(w, "catchup_in_progress", before);
+            query(w,false,expected);
+        }
         gate.Release();recovery.get();chain.before_read={};
         if(pause_height==128) BOOST_REQUIRE(m_interrupt.reset());
         BOOST_REQUIRE(entered);BOOST_REQUIRE(w->PQGroupCatchupPending());
         BOOST_CHECK(cursor(*w).vHave==before.vHave);
+        check_recovery(w, "catchup_error", before);
         query(w,false,expected);
         // Write failure/exception after interrupted processing, before advancing
         // its cursor. The wrapper delegates successful writes/transactions to SQLite.
@@ -272,11 +328,14 @@ BOOST_AUTO_TEST_CASE(concurrent_batches_faults_restart_and_midbatch_reorg)
         w->CatchUpPQGroups();
         BOOST_REQUIRE_EQUAL(control.hits,1U);BOOST_REQUIRE(w->PQGroupCatchupPending());
         BOOST_CHECK(cursor(*w).vHave==before.vHave);query(w,false,expected);
+        check_recovery(w, "catchup_error", before);
         w.reset();w=load(path,false); // Close and reopen the real SQLite database, locked.
         BOOST_CHECK(!w->PQGroupAuthenticationPending());BOOST_REQUIRE(w->PQGroupCatchupPending());
         BOOST_CHECK(cursor(*w).vHave==before.vHave);query(w,false,expected);
+        check_recovery(w, "catchup_pending", before);
         for(unsigned n=0;n<4 && w->PQGroupCatchupPending();++n) w->CatchUpPQGroups();
         BOOST_REQUIRE(!w->PQGroupCatchupPending());query(w,true,expected);
+        check_recovery(w, "complete", cursor(*w));
     }
     // Before-cursor transaction persistence faults must also be retryable.
     for(bool after_first:{false,true}) for(bool throws:{false,true}) {
