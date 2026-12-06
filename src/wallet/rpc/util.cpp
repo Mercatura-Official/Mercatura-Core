@@ -20,12 +20,18 @@ namespace wallet {
 static const std::string WALLET_ENDPOINT_BASE = "/wallet/";
 const std::string HELP_REQUIRING_PASSPHRASE{"\nRequires wallet passphrase to be set with walletpassphrase call if wallet is encrypted.\n"};
 
-void EnsureWalletAccountingComplete(const CWallet& wallet)
+bool IsWalletAccountingComplete(const CWallet& wallet)
 {
     AssertLockHeld(wallet.cs_wallet);
     // Authentication establishes trusted ownership ranges, not discovery of
     // their history. Pending remains set across failed/interrupted catch-up.
-    if (wallet.PQGroupAuthenticationPending() || wallet.PQGroupCatchupPending()) {
+    return !wallet.PQGroupAuthenticationPending() && !wallet.PQGroupCatchupPending();
+}
+
+void EnsureWalletAccountingComplete(const CWallet& wallet)
+{
+    AssertLockHeld(wallet.cs_wallet);
+    if (!IsWalletAccountingComplete(wallet)) {
         throw JSONRPCError(RPC_WALLET_ERROR, "MercaWeave accounting incomplete: authentication or historical catch-up pending; see getwalletinfo.");
     }
 }

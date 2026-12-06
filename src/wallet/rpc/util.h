@@ -47,6 +47,9 @@ bool GetWalletNameFromJSONRPCRequest(const JSONRPCRequest& request, std::string&
 std::string EnsureUniqueWalletName(const JSONRPCRequest& request, std::optional<std::string_view> wallet_name);
 
 void EnsureWalletIsUnlocked(const CWallet&);
+/** Whether MercaWeave authentication and historical catch-up are complete. */
+bool IsWalletAccountingComplete(const CWallet& wallet) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet);
+
 //! Reject authoritative accounting while grouped ownership discovery is incomplete.
 //! Keep cs_wallet held through result construction to exclude recovery transitions.
 void EnsureWalletAccountingComplete(const CWallet& wallet) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet);

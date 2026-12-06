@@ -47,6 +47,7 @@ static RPCHelpMan getwalletinfo()
                         {RPCResult::Type::BOOL, "pq_group_authentication_pending", "MercaWeave accounting requires authentication"},
                         {RPCResult::Type::BOOL, "pq_group_catchup_pending", "MercaWeave transaction recovery is incomplete"},
                         {RPCResult::Type::STR, "pq_group_catchup_error", "Recovery limitation, or empty string"},
+                        {RPCResult::Type::BOOL, "accounting_complete", "Whether MercaWeave authentication and historical catch-up are complete; does not indicate general chain synchronization or ordinary rescan completion"},
                         {RPCResult::Type::OBJ, "pq_capabilities", "Native post-quantum wallet capabilities",
                         {
                             {RPCResult::Type::STR, "signature_algorithm", "Native PQ signature algorithm"},
@@ -107,6 +108,7 @@ static RPCHelpMan getwalletinfo()
     obj.pushKV("pq_group_authentication_pending", pwallet->PQGroupAuthenticationPending());
     obj.pushKV("pq_group_catchup_pending", pwallet->PQGroupCatchupPending());
     obj.pushKV("pq_group_catchup_error", pwallet->PQGroupCatchupError());
+    obj.pushKV("accounting_complete", IsWalletAccountingComplete(*pwallet));
 
     const bool pq_locked = pwallet->IsLocked();
     const bool standard_pq_available =

@@ -33,6 +33,16 @@ class RecoveryPruneTest(BitcoinTestFramework):
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
 
+    def assert_accounting_complete(self, wallet, expected):
+        info = wallet.getwalletinfo()
+        assert_equal(type(info["accounting_complete"]), bool)
+        assert_equal(info["accounting_complete"], expected)
+        assert_equal(
+            info["accounting_complete"],
+            not info["pq_group_authentication_pending"]
+            and not info["pq_group_catchup_pending"],
+        )
+
     def accounting_errors(self, phase):
         def client(method):
             wallet = get_rpc_proxy(self.nodes[0].url.rstrip("/") + "/wallet/recover", 0, timeout=30)
@@ -53,6 +63,8 @@ class RecoveryPruneTest(BitcoinTestFramework):
         mining, native = miner.getnewaddress(), owner.getnewaddress()
         group = owner.getnewmercaweaveaddress()
         self.group = group
+        self.assert_accounting_complete(miner, True)
+        self.assert_accounting_complete(owner, True)
         password = "disposable-pruning-qualification"
         owner.encryptwallet(password)
         node.unloadwallet("recover")
@@ -65,6 +77,7 @@ class RecoveryPruneTest(BitcoinTestFramework):
         node.loadwallet("recover")
         owner = node.get_wallet_rpc("recover")
         assert owner.getwalletinfo()["pq_group_authentication_pending"]
+        self.assert_accounting_complete(owner, False)
         template = node.getblocktemplate({"rules": ["segwit"]})
         coinbase = create_coinbase(template["height"])
         coinbase.vout = [
@@ -110,6 +123,8 @@ class RecoveryPruneTest(BitcoinTestFramework):
             info = owner.getwalletinfo()
             return not info["pq_group_authentication_pending"] and info["pq_group_catchup_pending"] and bool(info["pq_group_catchup_error"])
         self.wait_until(failed)
+        self.assert_accounting_complete(owner, False)
+        self.assert_accounting_complete(miner, True)
         assert owner.getaddressinfo(group)["pq_group_authenticated"]
         assert_raises_rpc_error(-5, "Invalid or non-wallet transaction id", owner.gettransaction, receipt_id)
         assert_raises_rpc_error(-4, "accounting incomplete", owner.gettransaction, native_id)
@@ -135,6 +150,8 @@ class RecoveryPruneTest(BitcoinTestFramework):
                 node.loadwallet("recover")
             owner = node.get_wallet_rpc("recover")
             self.wait_until(failed)
+            self.assert_accounting_complete(owner, False)
+            self.assert_accounting_complete(node.get_wallet_rpc("miner"), True)
             assert_equal(owner.getwalletinfo()["unlocked_until"], 0)
             assert owner.getaddressinfo(group)["pq_group_authenticated"]
             requests += self.accounting_errors(phase)
@@ -159,6 +176,7 @@ class RecoveryPruneTest(BitcoinTestFramework):
         owner = node.get_wallet_rpc("recover")
         self.wait_until(lambda: not owner.getwalletinfo()["pq_group_catchup_pending"], timeout=120)
         assert_equal(owner.getwalletinfo()["pq_group_catchup_error"], "")
+        self.assert_accounting_complete(owner, True)
         assert_equal(owner.getbalance(), Decimal("3.00"))
         assert_equal(owner.getbalances()["mine"]["trusted"], Decimal("3.00"))
         assert_equal(owner.getreceivedbyaddress(group), Decimal("2.00"))
@@ -177,6 +195,7 @@ class RecoveryPruneTest(BitcoinTestFramework):
         assert_equal({(i["txid"], i["vout"]) for i in sweep["tx"]["vin"]}, {(native_id, 0), (receipt_id, 0)})
         assert_equal(sum(o["value"] for o in sweep["tx"]["vout"]) + sweep["fee"], Decimal("3.00"))
         owner.walletlock()
+        self.assert_accounting_complete(owner, True)
         for history in (owner.listtransactions(), owner.listsinceblock()["transactions"]):
             for txid, amount in ((receipt_id, Decimal("2.00")), (native_id, Decimal("1.00"))):
                 incoming = [t for t in history if t["txid"] == txid and t["confirmations"] > 0]
