@@ -12,6 +12,7 @@
 #include <consensus/validation.h>
 #include <crypto/hex_base.h>
 #include <key_io.h>
+#include <policy/policy.h>
 // IWYU incorrectly suggests replacing this header
 // with forward declarations.
 // See https://github.com/include-what-you-use/include-what-you-use/issues/1886.
@@ -454,6 +455,8 @@ void TxToUniv(const CTransaction& tx, const uint256& block_hash, UniValue& entry
     entry.pushKV("size", serialized_size);
     entry.pushKV("vsize", serialized_size);
     entry.pushKV("weight", GetTransactionWeight(tx));
+    entry.pushKV("capacity_bytes", GetTransactionCapacityBytes(tx));
+    entry.pushKV("bip141_vsize", GetVirtualTransactionSize(tx));
     entry.pushKV("locktime", tx.nLockTime);
 
     UniValue vin{UniValue::VARR};

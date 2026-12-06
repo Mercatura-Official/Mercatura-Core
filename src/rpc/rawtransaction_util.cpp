@@ -375,6 +375,8 @@ std::vector<RPCResult> DecodeTxDoc(const std::string& txid_field_doc, bool walle
         {RPCResult::Type::NUM, "size", "The serialized transaction size"},
         {RPCResult::Type::NUM, "vsize", "The Mercatura effective transaction size without witness discount (equals size in this context)"},
         {RPCResult::Type::NUM, "weight", "The transaction's witness-weight value; Mercatura vsize is not derived from weight/4"},
+        {RPCResult::Type::NUM, "capacity_bytes", "Transaction contribution to Mercatura block byte capacity, without witness discount"},
+        {RPCResult::Type::NUM, "bip141_vsize", "Unadjusted BIP141 virtual size in bytes, for compatibility only; not Mercatura fee-accounting size"},
         {RPCResult::Type::NUM, "version", "The version"},
         {RPCResult::Type::NUM_TIME, "locktime", "The lock time"},
         {RPCResult::Type::ARR, "vin", "",

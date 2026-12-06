@@ -25,6 +25,7 @@
 #include <node/miner.h>
 #include <node/warnings.h>
 #include <policy/ephemeral_policy.h>
+#include <policy/policy.h>
 #include <pow.h>
 #include <rpc/blockchain.h>
 #include <rpc/block_validation_catcher.h>
@@ -835,6 +836,11 @@ static RPCHelpMan getblocktemplate()
                         {RPCResult::Type::NUM, "fee", "difference in value between transaction inputs and outputs (in Mercatura base units); for coinbase transactions, this is a negative Number of the total collected block fees (ie, not including the block subsidy); if key is not present, fee is unknown and clients MUST NOT assume there isn't one"},
                         {RPCResult::Type::NUM, "sigops", "total SigOps cost, as counted for purposes of block limits; if key is not present, sigop cost is unknown and clients MUST NOT assume it is zero"},
                         {RPCResult::Type::NUM, "weight", "BIP141 transaction weight, retained for mining-client compatibility; Mercatura block capacity is enforced using full serialized bytes"},
+                        {RPCResult::Type::NUM, "size", "Full serialized transaction size in bytes, including witness"},
+                        {RPCResult::Type::NUM, "capacity_bytes", "Transaction contribution to Mercatura block byte capacity"},
+                        {RPCResult::Type::NUM, "bip141_vsize", "Unadjusted BIP141 virtual size in bytes, for compatibility only"},
+                        {RPCResult::Type::NUM, "fee_size", "Effective fee-accounting size in bytes, including sigop adjustment without witness discount"},
+                        {RPCResult::Type::NUM, "sigop_cost", "Unscaled signature-operation resource cost, including native PQ and MercaWeave accounting"},
                     }},
                 }},
                 {RPCResult::Type::OBJ_DYN, "coinbaseaux", "data that should be included in the coinbase's scriptSig content",
@@ -1097,6 +1103,12 @@ static RPCHelpMan getblocktemplate()
         }
         entry.pushKV("sigops", nTxSigOps);
         entry.pushKV("weight", GetTransactionWeight(tx));
+        const int64_t sigop_cost{tx_sigops.at(index_in_template)};
+        entry.pushKV("size", tx.ComputeTotalSize());
+        entry.pushKV("capacity_bytes", GetTransactionCapacityBytes(tx));
+        entry.pushKV("bip141_vsize", GetVirtualTransactionSize(tx));
+        entry.pushKV("fee_size", GetTransactionFeeSize(tx, sigop_cost, ::nBytesPerSigOp));
+        entry.pushKV("sigop_cost", sigop_cost);
 
         transactions.push_back(std::move(entry));
     }

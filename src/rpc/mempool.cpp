@@ -17,6 +17,7 @@
 #include <netbase.h>
 #include <node/mempool_persist_args.h>
 #include <node/types.h>
+#include <policy/policy.h>
 #include <policy/rbf.h>
 #include <policy/settings.h>
 #include <primitives/transaction.h>
@@ -292,7 +293,12 @@ static RPCHelpMan testmempoolaccept()
                     {RPCResult::Type::STR, "package-error", /*optional=*/true, "Package validation error, if any (only possible if rawtxs had more than 1 transaction)."},
                     {RPCResult::Type::BOOL, "allowed", /*optional=*/true, "Whether this tx would be accepted to the mempool and pass client-specified maxfeerate. "
                                                        "If not present, the tx was not fully validated due to a failure in another tx in the list."},
-                    {RPCResult::Type::NUM, "vsize", /*optional=*/true, "Mercatura effective transaction size used for fee accounting, with no witness discount (only present when 'allowed' is true)"},
+                    {RPCResult::Type::NUM, "vsize", /*optional=*/true, "Mercatura effective fee-accounting size, including sigop adjustment without witness discount (only present when 'allowed' is true)"},
+                    {RPCResult::Type::NUM, "size", /*optional=*/true, "Full serialized transaction size in bytes (only present when 'allowed' is true)"},
+                    {RPCResult::Type::NUM, "capacity_bytes", /*optional=*/true, "Transaction contribution to block byte capacity (only present when 'allowed' is true)"},
+                    {RPCResult::Type::NUM, "weight", /*optional=*/true, "BIP141 transaction weight (only present when 'allowed' is true)"},
+                    {RPCResult::Type::NUM, "bip141_vsize", /*optional=*/true, "Unadjusted BIP141 virtual size for compatibility only (only present when 'allowed' is true)"},
+                    {RPCResult::Type::NUM, "fee_size", /*optional=*/true, "Effective fee-accounting size in bytes, including sigop adjustment; equals vsize (only present when 'allowed' is true)"},
                     {RPCResult::Type::OBJ, "fees", /*optional=*/true, "Transaction fees (only present if 'allowed' is true)",
                     {
                         {RPCResult::Type::STR_AMOUNT, "base", "transaction fee in " + CURRENCY_UNIT},
@@ -386,6 +392,11 @@ static RPCHelpMan testmempoolaccept()
                         // These can be used to calculate the feerate.
                         result_inner.pushKV("allowed", true);
                         result_inner.pushKV("vsize", virtual_size);
+                        result_inner.pushKV("size", tx->ComputeTotalSize());
+                        result_inner.pushKV("capacity_bytes", GetTransactionCapacityBytes(*tx));
+                        result_inner.pushKV("weight", GetTransactionWeight(*tx));
+                        result_inner.pushKV("bip141_vsize", GetVirtualTransactionSize(*tx));
+                        result_inner.pushKV("fee_size", virtual_size);
                         UniValue fees(UniValue::VOBJ);
                         fees.pushKV("base", ValueFromAmount(fee));
                         fees.pushKV("effective-feerate", ValueFromAmount(tx_result.m_effective_feerate.value().GetFeePerK()));
@@ -416,13 +427,13 @@ static RPCHelpMan testmempoolaccept()
 static std::vector<RPCResult> ClusterDescription()
 {
     return {
-        RPCResult{RPCResult::Type::NUM, "clusterweight", "total sigops-adjusted weight (as defined in BIP 141 and modified by '-bytespersigop')"},
+        RPCResult{RPCResult::Type::NUM, "clusterweight", "Total Mercatura fee-accounting weight, without witness discount and including sigop adjustment"},
         RPCResult{RPCResult::Type::NUM, "txcount", "number of transactions"},
         RPCResult{RPCResult::Type::ARR, "chunks", "chunks in this cluster (in mining order)",
             {RPCResult{RPCResult::Type::OBJ, "chunk", "",
                 {
                     RPCResult{RPCResult::Type::NUM, "chunkfee", "fees of the transactions in this chunk"},
-                    RPCResult{RPCResult::Type::NUM, "chunkweight", "sigops-adjusted weight of all transactions in this chunk"},
+                    RPCResult{RPCResult::Type::NUM, "chunkweight", "Total Mercatura fee-accounting weight of all transactions in this chunk"},
                     RPCResult{RPCResult::Type::ARR, "txs", "transactions in this chunk in mining order",
                         {RPCResult{RPCResult::Type::STR_HEX, "txid", "transaction id"}}},
                 }
@@ -434,15 +445,20 @@ static std::vector<RPCResult> ClusterDescription()
 static std::vector<RPCResult> MempoolEntryDescription()
 {
     return {
-        RPCResult{RPCResult::Type::NUM, "vsize", "virtual transaction size as defined in BIP 141. This is different from actual serialized size for witness transactions as witness data is discounted."},
+        RPCResult{RPCResult::Type::NUM, "vsize", "Mercatura effective fee-accounting size, including sigop adjustment without witness discount"},
         RPCResult{RPCResult::Type::NUM, "weight", "transaction weight as defined in BIP 141."},
+        RPCResult{RPCResult::Type::NUM, "size", "Full serialized transaction size in bytes, including witness"},
+        RPCResult{RPCResult::Type::NUM, "capacity_bytes", "Transaction contribution to Mercatura block byte capacity"},
+        RPCResult{RPCResult::Type::NUM, "bip141_vsize", "Unadjusted BIP141 virtual size in bytes, for compatibility only"},
+        RPCResult{RPCResult::Type::NUM, "fee_size", "Effective fee-accounting size in bytes, including sigop adjustment; equals vsize"},
+        RPCResult{RPCResult::Type::NUM, "sigop_cost", "Cached transaction signature-operation resource cost, including native PQ and MercaWeave accounting"},
         RPCResult{RPCResult::Type::NUM_TIME, "time", "local time transaction entered pool in seconds since 1 Jan 1970 GMT"},
         RPCResult{RPCResult::Type::NUM, "height", "block height when transaction entered pool"},
         RPCResult{RPCResult::Type::NUM, "descendantcount", "number of in-mempool descendant transactions (including this one)"},
-        RPCResult{RPCResult::Type::NUM, "descendantsize", "virtual transaction size of in-mempool descendants (including this one)"},
+        RPCResult{RPCResult::Type::NUM, "descendantsize", "Total effective fee-accounting size of in-mempool descendants (including this one)"},
         RPCResult{RPCResult::Type::NUM, "ancestorcount", "number of in-mempool ancestor transactions (including this one)"},
-        RPCResult{RPCResult::Type::NUM, "ancestorsize", "virtual transaction size of in-mempool ancestors (including this one)"},
-        RPCResult{RPCResult::Type::NUM, "chunkweight", "sigops-adjusted weight (as defined in BIP 141 and modified by '-bytespersigop') of this transaction's chunk"},
+        RPCResult{RPCResult::Type::NUM, "ancestorsize", "Total effective fee-accounting size of in-mempool ancestors (including this one)"},
+        RPCResult{RPCResult::Type::NUM, "chunkweight", "Mercatura fee-accounting weight of this transaction's chunk, including sigop adjustment without witness discount"},
         RPCResult{RPCResult::Type::STR_HEX, "wtxid", "hash of serialized transaction, including witness data"},
         RPCResult{RPCResult::Type::OBJ, "fees", "",
             {
@@ -515,8 +531,14 @@ static void entryToJSON(const CTxMemPool& pool, UniValue& info, const CTxMemPool
     auto [ancestor_count, ancestor_size, ancestor_fees] = pool.CalculateAncestorData(e);
     auto [descendant_count, descendant_size, descendant_fees] = pool.CalculateDescendantData(e);
 
-    info.pushKV("vsize", e.GetTxSize());
+    const auto fee_size{e.GetTxSize()};
+    info.pushKV("vsize", fee_size);
     info.pushKV("weight", e.GetTxWeight());
+    info.pushKV("size", e.GetTx().ComputeTotalSize());
+    info.pushKV("capacity_bytes", GetTransactionCapacityBytes(e.GetTx()));
+    info.pushKV("bip141_vsize", GetVirtualTransactionSize(e.GetTx()));
+    info.pushKV("fee_size", fee_size);
+    info.pushKV("sigop_cost", e.GetSigOpCost());
     info.pushKV("time", count_seconds(e.GetTime()));
     info.pushKV("height", e.GetHeight());
     info.pushKV("descendantcount", descendant_count);
@@ -1067,7 +1089,7 @@ static RPCHelpMan getmempoolinfo()
             {
                 {RPCResult::Type::BOOL, "loaded", "True if the initial load attempt of the persisted mempool finished"},
                 {RPCResult::Type::NUM, "size", "Current tx count"},
-                {RPCResult::Type::NUM, "bytes", "Sum of all virtual transaction sizes as defined in BIP 141. Differs from actual serialized size because witness data is discounted"},
+                {RPCResult::Type::NUM, "bytes", "Sum of effective Mercatura fee-accounting sizes, including sigop adjustment without witness discount"},
                 {RPCResult::Type::NUM, "usage", "Total memory usage for the mempool"},
                 {RPCResult::Type::STR_AMOUNT, "total_fee", "Total fees for the mempool in " + CURRENCY_UNIT + ", ignoring modified fees through prioritisetransaction"},
                 {RPCResult::Type::NUM, "maxmempool", "Maximum memory usage for the mempool"},
@@ -1079,7 +1101,7 @@ static RPCHelpMan getmempoolinfo()
                 {RPCResult::Type::BOOL, "permitbaremultisig", "True if the mempool accepts transactions with bare multisig outputs"},
                 {RPCResult::Type::NUM, "maxdatacarriersize", "Maximum number of bytes that can be used by OP_RETURN outputs in the mempool"},
                 {RPCResult::Type::NUM, "limitclustercount", "Maximum number of transactions that can be in a cluster (configured by -limitclustercount)"},
-                {RPCResult::Type::NUM, "limitclustersize", "Maximum size of a cluster in virtual bytes (configured by -limitclustersize)"},
+                {RPCResult::Type::NUM, "limitclustersize", "Maximum effective fee-accounting size of a cluster in bytes (configured by -limitclustersize)"},
                 {RPCResult::Type::BOOL, "optimal", "If the mempool is in a known-optimal transaction ordering"},
             }},
         RPCExamples{
@@ -1327,7 +1349,7 @@ static RPCHelpMan submitpackage()
                     {RPCResult::Type::OBJ, "wtxid", "transaction wtxid", {
                         {RPCResult::Type::STR_HEX, "txid", "The transaction hash in hex"},
                         {RPCResult::Type::STR_HEX, "other-wtxid", /*optional=*/true, "The wtxid of a different transaction with the same txid but different witness found in the mempool. This means the submitted transaction was ignored."},
-                        {RPCResult::Type::NUM, "vsize", /*optional=*/true, "Sigops-adjusted virtual transaction size."},
+                        {RPCResult::Type::NUM, "vsize", /*optional=*/true, "Effective Mercatura fee-accounting size, including sigop adjustment without witness discount."},
                         {RPCResult::Type::OBJ, "fees", /*optional=*/true, "Transaction fees", {
                             {RPCResult::Type::STR_AMOUNT, "base", "transaction fee in " + CURRENCY_UNIT},
                             {RPCResult::Type::STR_AMOUNT, "effective-feerate", /*optional=*/true, "if the transaction was not already in the mempool, the effective feerate in " + CURRENCY_UNIT + " per KvB. For example, the package feerate and/or feerate with modified fees from prioritisetransaction."},

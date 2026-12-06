@@ -3,6 +3,10 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <core_io.h>
+#include <consensus/validation.h>
+#include <policy/policy.h>
+#include <primitives/transaction.h>
+#include <script/script.h>
 #include <addresstype.h>
 #include <key_io.h>
 #include <interfaces/mining.h>
@@ -96,6 +100,70 @@ UniValue RPCTestingSetup::CallRPC(std::string args)
 
 BOOST_FIXTURE_TEST_SUITE(rpc_tests, RPCTestingSetup)
 
+
+BOOST_AUTO_TEST_CASE(mercatura_transaction_resources)
+{
+    CMutableTransaction base;
+    base.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), 0});
+    base.vout.emplace_back(1, CScript() << OP_TRUE);
+
+    auto check_resources = [](const CTransaction& tx) {
+        UniValue result{UniValue::VOBJ};
+        TxToUniv(tx, uint256{}, result, /*include_hex=*/true);
+
+        const int64_t size{static_cast<int64_t>(tx.ComputeTotalSize())};
+        const int64_t weight{GetTransactionWeight(tx)};
+        const int64_t capacity{static_cast<int64_t>(GetTransactionCapacityBytes(tx))};
+        const int64_t vsize{GetVirtualTransactionSize(tx)};
+
+        BOOST_CHECK_EQUAL(result["size"].getInt<int64_t>(), size);
+        BOOST_CHECK_EQUAL(result["vsize"].getInt<int64_t>(), size);
+        BOOST_CHECK_EQUAL(result["weight"].getInt<int64_t>(), weight);
+        BOOST_CHECK_EQUAL(result["capacity_bytes"].getInt<int64_t>(), capacity);
+        BOOST_CHECK_EQUAL(result["bip141_vsize"].getInt<int64_t>(), vsize);
+
+        BOOST_CHECK_EQUAL(capacity, size);
+        BOOST_CHECK_EQUAL(result["hex"].get_str().size(), size * 2);
+        BOOST_CHECK_EQUAL(vsize, (weight + WITNESS_SCALE_FACTOR - 1) /
+                                     WITNESS_SCALE_FACTOR);
+
+        BOOST_CHECK(!result.exists("fee_size"));
+        BOOST_CHECK(!result.exists("sigop_cost"));
+
+        if (tx.HasWitness()) {
+            BOOST_CHECK_LT(vsize, size);
+        } else {
+            BOOST_CHECK_EQUAL(vsize, size);
+        }
+    };
+
+    check_resources(CTransaction{base});
+
+    for (const size_t witness_size : {size_t{1}, size_t{100}, size_t{253}, size_t{3309}, size_t{1952}}) {
+        CMutableTransaction witness{base};
+        witness.vin[0].scriptWitness.stack.emplace_back(witness_size, 0x42);
+        check_resources(CTransaction{witness});
+    }
+
+    CMutableTransaction pq{base};
+    pq.vin[0].scriptWitness.stack.emplace_back(3309, 0x42);
+    pq.vin[0].scriptWitness.stack.emplace_back(1952, 0x24);
+    check_resources(CTransaction{pq});
+
+    CMutableTransaction multiple{pq};
+    multiple.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), 1});
+    multiple.vin[1].scriptWitness.stack.emplace_back(3309, 0x42);
+    multiple.vin[1].scriptWitness.stack.emplace_back(1952, 0x24);
+    multiple.vout.emplace_back(2, CScript() << OP_TRUE);
+    check_resources(CTransaction{multiple});
+
+    const CTransaction tx{pq};
+    const int64_t size{static_cast<int64_t>(tx.ComputeTotalSize())};
+
+    BOOST_CHECK_EQUAL(GetTransactionFeeSize(tx, 0, 0), size);
+    BOOST_CHECK_EQUAL(GetTransactionFeeSize(tx, 4, 20), size);
+    BOOST_CHECK_GT(GetTransactionFeeSize(tx, 4, 100000), size);
+}
 
 BOOST_AUTO_TEST_CASE(mercatura_emission_info)
 {
