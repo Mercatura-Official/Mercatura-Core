@@ -964,6 +964,7 @@ class CustodyTest(MercaWeaveTest):
         self.sync_all()
         alice = node.get_wallet_rpc("alice")
         alice.rescanblockchain()
+        self.wait_for_recovery(alice)
         assert_equal(alice.getbalance(), expected)
         assert alice.getaddressinfo(group)["pq_group_authenticated"]
         self.record(

@@ -53,7 +53,15 @@ public:
     {
         LOCK(m_mutex);
         auto inserted = m_map.emplace(callbacks.get(), m_list.end());
-        if (inserted.second) inserted.first->second = m_list.emplace(m_list.end());
+        if (inserted.second) {
+            try {
+                inserted.first->second = m_list.emplace(m_list.end());
+            } catch (...) {
+                // Do not leave a map entry pointing at end() on allocation failure.
+                m_map.erase(inserted.first);
+                throw;
+            }
+        }
         inserted.first->second->callbacks = std::move(callbacks);
     }
 
@@ -85,9 +93,15 @@ public:
         WAIT_LOCK(m_mutex, lock);
         for (auto it = m_list.begin(); it != m_list.end();) {
             ++it->count;
-            {
+            try {
                 REVERSE_LOCK(lock, m_mutex);
                 f(*it->callbacks);
+            } catch (...) {
+                // REVERSE_LOCK reacquires m_mutex before this cleanup. The
+                // active reference keeps it valid even after self/concurrent
+                // unregistration. Preserve exception propagation and ordering.
+                if (!--it->count) m_list.erase(it);
+                throw;
             }
             it = --it->count ? std::next(it) : m_list.erase(it);
         }
@@ -136,6 +150,18 @@ void ValidationSignals::UnregisterValidationInterface(CValidationInterface* call
 void ValidationSignals::UnregisterAllValidationInterfaces()
 {
     m_internals->Clear();
+}
+
+ScopedValidationInterfaceRegistration::ScopedValidationInterfaceRegistration(
+    ValidationSignals& signals, std::shared_ptr<CValidationInterface> callbacks)
+    : m_signals{signals}, m_callbacks{std::move(callbacks)}
+{
+    m_signals.RegisterSharedValidationInterface(m_callbacks);
+}
+
+ScopedValidationInterfaceRegistration::~ScopedValidationInterfaceRegistration() noexcept
+{
+    m_signals.UnregisterSharedValidationInterface(m_callbacks);
 }
 
 void ValidationSignals::CallFunctionInValidationInterfaceQueue(std::function<void()> func)

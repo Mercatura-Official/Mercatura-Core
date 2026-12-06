@@ -3,6 +3,9 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <core_io.h>
+#include <addresstype.h>
+#include <key_io.h>
+#include <interfaces/mining.h>
 #include <interfaces/chain.h>
 #include <node/context.h>
 #include <rpc/blockchain.h>
@@ -85,6 +88,31 @@ UniValue RPCTestingSetup::CallRPC(std::string args)
 
 
 BOOST_FIXTURE_TEST_SUITE(rpc_tests, RPCTestingSetup)
+
+BOOST_AUTO_TEST_CASE(mercaweave_cli_account_conversion)
+{
+    // Exercise the same conversion path as mercatura-cli, independently of
+    // wallet validation (JSON numbers outside the account domain still parse).
+    for (const std::string account : {"0", "7", "2147483647", "4294967295", "4294967296", "-1", "1.5"}) {
+        const auto positional = RPCConvertValues("getnewmercaweaveaddress", {"label=a=b", account, "receive"});
+        BOOST_CHECK(positional[1].isNum());
+        BOOST_CHECK_EQUAL(positional[1].write(), account);
+        BOOST_CHECK_EQUAL(positional[0].get_str(), "label=a=b");
+        BOOST_CHECK_EQUAL(positional[2].get_str(), "receive");
+        const auto named = RPCConvertNamedValues("getnewmercaweaveaddress", {"label=a=b", "account=" + account});
+        BOOST_CHECK(named["account"].isNum());
+        BOOST_CHECK_EQUAL(named["account"].write(), account);
+        BOOST_CHECK_EQUAL(named["label"].get_str(), "a=b");
+    }
+    const auto mixed = RPCConvertNamedValues("getnewmercaweaveaddress", {"mixed=a=b", "account=3", "purpose=receive"});
+    BOOST_CHECK_EQUAL(mixed["args"][0].get_str(), "mixed=a=b");
+    BOOST_CHECK_EQUAL(mixed["account"].getInt<int>(), 3);
+    BOOST_CHECK_EQUAL(mixed["purpose"].get_str(), "receive");
+    BOOST_CHECK_EQUAL(RPCConvertValues("getnewmercaweaveaddress", {}).size(), 0U);
+    BOOST_CHECK(RPCConvertNamedValues("getnewmercaweaveaddress", {"label=a=b"})["account"].isNull());
+    BOOST_CHECK_THROW(RPCConvertValues("getnewmercaweaveaddress", {"", "invalid"}), std::runtime_error);
+    BOOST_CHECK_THROW(RPCConvertNamedValues("getnewmercaweaveaddress", {"account=invalid"}), std::runtime_error);
+}
 
 BOOST_AUTO_TEST_CASE(rpc_namedparams)
 {
@@ -388,6 +416,57 @@ BOOST_AUTO_TEST_CASE(rpc_ban)
     o1 = ar[0].get_obj();
     adr = o1.find_value("address");
     BOOST_CHECK_EQUAL(adr.get_str(), "2001:4d48:ac57:400:cacf:e9ff:fe1d:9c63/128");
+}
+
+BOOST_AUTO_TEST_CASE(generate_maxtries_validation)
+{
+    if (RPCIsInWarmup(nullptr)) SetRPCWarmupFinished();
+    for (const std::string method : {"generatetoaddress", "generatetodescriptor"}) {
+        const std::string blocks = method == "generatetoaddress" ? "nblocks" : "num_blocks";
+        const std::string output = method == "generatetoaddress" ? "address" : "descriptor";
+        auto check = [&](const std::string& budget, bool named, int code) {
+            JSONRPCRequest request;
+            request.context = &m_node;
+            request.strMethod = method;
+            request.params = named
+                ? RPCConvertNamedValues(method, {blocks + "=0", output + "=invalid", "maxtries=" + budget})
+                : RPCConvertValues(method, {"0", "invalid", budget});
+            BOOST_TEST_CONTEXT(method << " maxtries=" << budget << " named=" << named) {
+                // A valid budget reaches destination validation. No mining is
+                // possible even if a boundary regression accepts an invalid budget.
+                BOOST_CHECK_EXCEPTION(tableRPC.execute(request), UniValue, [&](const UniValue& error) {
+                    BOOST_CHECK_EQUAL(error["code"].getInt<int>(), code);
+                    return error["code"].getInt<int>() == code &&
+                        (code != RPC_INVALID_PARAMETER || error["message"].get_str().find("maxtries") != std::string::npos);
+                });
+            }
+        };
+        for (bool named : {false, true}) {
+            for (const auto* budget : {"0", "1", "1000000", "2147483647", "2147483648", "4294967295",
+                                       "9223372036854775807", "9223372036854775808", "18446744073709551615"}) {
+                check(budget, named, RPC_INVALID_ADDRESS_OR_KEY);
+            }
+            for (const auto* budget : {"-1", "-100", "-2147483648", "-2147483649", "18446744073709551616", "1.5", "1e100"}) {
+                check(budget, named, RPC_INVALID_PARAMETER);
+            }
+            check("\"invalid\"", named, RPC_TYPE_ERROR);
+        }
+        BOOST_CHECK_THROW(RPCConvertValues(method, {"0", "invalid", "malformed"}), std::runtime_error);
+        BOOST_CHECK_THROW(RPCConvertNamedValues(method, {"maxtries=malformed"}), std::runtime_error);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(generate_maxtries_shutdown)
+{
+    m_node.mining = interfaces::MakeMining(m_node, /*wait_loaded=*/false);
+    const auto address = EncodeDestination(WitnessV2MercaturaPQ{uint256{1}});
+    // A pre-existing shutdown request must stop generation before any hashing,
+    // even at the largest accepted budget. Do not run an enormous mining job.
+    BOOST_REQUIRE(m_interrupt());
+    BOOST_CHECK(CallRPC("generatetoaddress 1 " + address + " 18446744073709551615").empty());
+    BOOST_CHECK(CallRPC("generatetodescriptor 1 addr(" + address + ") 18446744073709551615").empty());
+    BOOST_CHECK(m_interrupt.reset());
+    m_node.mining.reset();
 }
 
 BOOST_AUTO_TEST_CASE(rpc_convert_values_generatetoaddress)

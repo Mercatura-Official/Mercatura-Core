@@ -628,7 +628,7 @@ public:
                int{FillBlock(block1, block1_out, lock, active, chainman().m_blockman)} &
                int{FillBlock(block2, block2_out, lock, active, chainman().m_blockman)};
     }
-    void findCoins(std::map<COutPoint, Coin>& coins) override { return FindCoins(m_node, coins); }
+    void findCoins(std::map<COutPoint, Coin>& coins, bool check_mempool_spends = false, const std::optional<Txid>& replacing_txid = std::nullopt) override { return FindCoins(m_node, coins, check_mempool_spends, replacing_txid); }
     double guessVerificationProgress(const uint256& block_hash) override
     {
         LOCK(chainman().GetMutex());

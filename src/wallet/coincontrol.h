@@ -97,6 +97,8 @@ class CCoinControl
 {
 public:
     PQSpendingMode m_spending_mode{PQSpendingMode::AUTOMATIC};
+    //! Internal fee-bump target; never exempts unrelated mempool spends.
+    std::optional<Txid> m_replacing_txid;
     //! Custom change destination, if not set an address is generated
     CTxDestination destChange = CNoDestination();
     //! Override the default change type if set, ignored if destChange is set

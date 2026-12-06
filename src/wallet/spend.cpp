@@ -452,11 +452,42 @@ static OutputType GetOutputType(TxoutType type, bool is_from_p2sh)
     }
 }
 
+std::set<COutPoint> GetUnavailablePQGroupInputs(const CWallet& wallet, const std::vector<COutPoint>& inputs, const CCoinControl* coin_control)
+{
+    AssertLockHeld(wallet.cs_wallet);
+    std::set<COutPoint> unavailable;
+    if (!wallet.PQGroupCatchupPending()) return unavailable;
+
+    std::map<COutPoint, Coin> coins;
+    std::map<COutPoint, CTxOut> expected;
+    for (const auto& point : inputs) {
+        const auto txo = wallet.GetTXO(point);
+        const auto output = txo ? std::optional{txo->GetTxOut()} :
+            coin_control ? coin_control->GetExternalOutput(point) : std::nullopt;
+        if (output && wallet.GetPQGroupRecord(output->scriptPubKey)) {
+            coins.emplace(point, Coin{});
+            expected.emplace(point, *output);
+        }
+    }
+    if (coins.empty()) return unavailable;
+    // Existing wallet -> chain -> mempool lock order, as in FundTransaction.
+    // The lookup includes mempool-created outputs and excludes mempool spends.
+    wallet.chain().findCoins(coins, /*check_mempool_spends=*/true, coin_control ? coin_control->m_replacing_txid : std::nullopt);
+    for (const auto& [point, coin] : coins) {
+        if (coin.IsSpent() || coin.out != expected.at(point)) unavailable.insert(point);
+    }
+    return unavailable;
+}
+
 // Fetch and validate the coin control selected inputs.
 // Coins could be internal (from the wallet) or external.
 util::Result<CoinsResult> FetchSelectedInputs(const CWallet& wallet, const CCoinControl& coin_control,
                                             const CoinSelectionParams& coin_selection_params)
 {
+    AssertLockHeld(wallet.cs_wallet);
+    if (!GetUnavailablePQGroupInputs(wallet, coin_control.ListSelected(), &coin_control).empty()) {
+        return util::Error{_("Selected MercaWeave input is not currently available (spent or missing)")};
+    }
     CoinsResult result;
     const bool can_grind_r = wallet.CanGrindR();
     std::map<COutPoint, CAmount> map_of_bump_fees = wallet.chain().calculateIndividualBumpFees(coin_control.ListSelected(), coin_selection_params.m_effective_feerate);
@@ -577,6 +608,14 @@ CoinsResult AvailableCoins(const CWallet& wallet,
 {
     AssertLockHeld(wallet.cs_wallet);
 
+    std::set<COutPoint> unavailable;
+    if (wallet.PQGroupCatchupPending()) {
+        std::vector<COutPoint> candidates;
+        candidates.reserve(wallet.GetTXOs().size());
+        for (const auto& [point, txo] : wallet.GetTXOs()) candidates.push_back(point);
+        unavailable = GetUnavailablePQGroupInputs(wallet, candidates);
+    }
+
     CoinsResult result;
     // track unconfirmed truc outputs separately if we are tracking trucness
     std::vector<std::pair<OutputType, COutput>> unconfirmed_truc_coins;
@@ -594,6 +633,8 @@ CoinsResult AvailableCoins(const CWallet& wallet,
     // Cache for whether each tx passes the tx level checks (first bool), and whether the transaction is "safe" (second bool)
     std::unordered_map<Txid, std::pair<bool, bool>, SaltedTxidHasher> tx_safe_cache;
     for (const auto& [outpoint, txo] : wallet.GetTXOs()) {
+        // Filter before count/sum limits, fee estimates and candidate selection.
+        if (unavailable.contains(outpoint)) continue;
         const CWalletTx& wtx = txo.GetWalletTx();
         const CTxOut& output = txo.GetTxOut();
 
@@ -1369,6 +1410,13 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
         bool sign) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
 {
     AssertLockHeld(wallet.cs_wallet);
+
+    // Reject unavailable explicit grouped inputs before deriving change. The
+    // selected-input boundary rechecks when consuming them, as chain/mempool
+    // state can change independently of cs_wallet.
+    if (coin_control.HasSelected() && !GetUnavailablePQGroupInputs(wallet, coin_control.ListSelected(), &coin_control).empty()) {
+        return util::Error{_("Selected MercaWeave input is not currently available (spent or missing)")};
+    }
 
     FastRandomContext rng_fast;
     CMutableTransaction txNew; // The resulting transaction that we make

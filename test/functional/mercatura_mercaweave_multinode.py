@@ -533,6 +533,7 @@ class MercaWeaveMultinodeTest(MercaWeaveTest):
         self.connect_nodes(1, 2)
         self.sync_all()
         receiver = relay.get_wallet_rpc('receiver')
+        self.wait_until(lambda: not receiver.getwalletinfo()['pq_group_catchup_pending'])
         assert_equal(receiver.getbalance(), saved_balance)
         assert receiver.getaddressinfo(foreign)['pq_group_authenticated']
         assert_equal(self.tips(), saved_tip)
@@ -573,6 +574,7 @@ class MercaWeaveMultinodeTest(MercaWeaveTest):
         node.unloadwallet('sender')
         node.loadwallet('sender')
         sender = node.get_wallet_rpc('sender')
+        self.wait_until(lambda: not sender.getwalletinfo()["pq_group_catchup_pending"] and sender.getwalletinfo()["scanning"] is False)
         sender.rescanblockchain()
         assert sender.getaddressinfo(group0)['pq_group_authenticated']
         assert pending_id in node.getrawmempool()

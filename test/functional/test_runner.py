@@ -93,6 +93,11 @@ MERCATURA_SCRIPTS = [
     'mercatura_mercaweave_multinode.py',
     'mercatura_mercaweave_custody.py',
     'mercatura_mercaweave_recovery.py',
+    'mercatura_mercaweave_rpc.py',
+    'mercatura_rpc_phase2.py',
+    'mercatura_rpc_phase3b2.py',
+    'mercatura_rpc_phase3b3.py',
+    'mercatura_rpc_phase3b4.py',
     'mercatura_spending_modes.py',
     'mercatura_mercaweave.py',
     'mercatura_block_capacity.py',
@@ -164,6 +169,7 @@ MERCATURA_SCRIPTS = [
 ]
 
 EXTENDED_SCRIPTS = [
+    'mercatura_rpc_recovery_prune.py',
     'feature_security_storage_compat.py',
     # These tests are not run by default.
     # Longest test should go first, to favor running tests in parallel

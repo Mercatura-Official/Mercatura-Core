@@ -328,6 +328,7 @@ class MercaWeaveTest(BitcoinTestFramework):
             node.loadwallet("sender")
         sender = node.get_wallet_rpc("sender")
         assert_equal(sender.getwalletinfo()["unlocked_until"], 0)
+        self.wait_until(lambda: not sender.getwalletinfo()["pq_group_catchup_pending"])
         assert_equal(sender.getbalance(), verified_balance)
         assert_equal(sender.listtransactions("*", 1000), verified_history)
         # Emulate an existing encrypted wallet written before this migration.
@@ -343,8 +344,8 @@ class MercaWeaveTest(BitcoinTestFramework):
         assert sender.getwalletinfo()["pq_group_authentication_pending"]
         assert_raises_rpc_error(-4, "accounting incomplete", sender.getbalance)
         assert_raises_rpc_error(-4, "accounting incomplete", sender.getbalances)
-        assert_raises_rpc_error(-4, "history incomplete", sender.listtransactions)
-        assert_raises_rpc_error(-4, "history incomplete", sender.listsinceblock)
+        assert_raises_rpc_error(-4, "accounting incomplete", sender.listtransactions)
+        assert_raises_rpc_error(-4, "accounting incomplete", sender.listsinceblock)
         assert_raises_rpc_error(-14, "passphrase entered was incorrect", sender.walletpassphrase, "wrong", 1)
         missed_confirmed = receiver.sendtoaddress(group0, Decimal("0.25"))
         self.sync_all()
@@ -370,6 +371,10 @@ class MercaWeaveTest(BitcoinTestFramework):
         assert_equal(sender.getwalletinfo()["unlocked_until"], 0)
         assert sender.gettransaction(missed_confirmed)["confirmations"] > 0
         assert_equal(sender.gettransaction(missed_mempool)["confirmations"], 0)
+        assert_equal(sender.getbalances()["mine"]["trusted"], sender.getbalance())
+        for history in (sender.listtransactions("*", 1000), sender.listsinceblock()["transactions"]):
+            for txid, amount in ((missed_confirmed, Decimal("0.25")), (missed_mempool, Decimal("0.5"))):
+                assert any(entry["txid"] == txid and entry["amount"] == amount for entry in history)
         # Migration survives a full shutdown; no recurring accounting unlock.
         migrated_balance = sender.getbalance()
         self.restart_node(0)

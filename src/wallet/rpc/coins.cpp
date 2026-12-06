@@ -20,6 +20,8 @@
 namespace wallet {
 static CAmount GetReceived(const CWallet& wallet, const UniValue& params, bool by_label) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
 {
+    EnsureWalletAccountingComplete(wallet);
+
     std::vector<CTxDestination> addresses;
     if (by_label) {
         // Get the set of addresses assigned to label
@@ -68,7 +70,7 @@ static CAmount GetReceived(const CWallet& wallet, const UniValue& params, bool b
 
         for (const CTxOut& txout : wtx.tx->vout) {
             if (output_scripts.contains(txout.scriptPubKey)) {
-                amount += txout.nValue;
+                amount = CheckedAddReceivedAmount(amount, txout.nValue);
             }
         }
     }
@@ -204,9 +206,7 @@ RPCHelpMan getbalance()
 
     bool avoid_reuse = GetAvoidReuseFlag(*pwallet, request.params[3]);
 
-    if (pwallet->PQGroupAuthenticationPending()) {
-        throw JSONRPCError(RPC_WALLET_ERROR, "MercaWeave accounting incomplete: authentication or catch-up pending; see getwalletinfo.");
-    }
+    EnsureWalletAccountingComplete(*pwallet);
     const auto bal = GetBalance(*pwallet, min_depth, avoid_reuse);
 
     return ValueFromAmount(bal.m_mine_trusted);
@@ -435,9 +435,7 @@ RPCHelpMan getbalances()
 
     LOCK(wallet.cs_wallet);
 
-    if (wallet.PQGroupAuthenticationPending()) {
-        throw JSONRPCError(RPC_WALLET_ERROR, "MercaWeave accounting incomplete: authentication or catch-up pending; see getwalletinfo.");
-    }
+    EnsureWalletAccountingComplete(wallet);
     const auto bal = GetBalance(wallet);
     UniValue balances{UniValue::VOBJ};
     {

@@ -2228,7 +2228,12 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
 
             if (!block.IsNull()) {
                 LOCK(cs_wallet);
-                if (!block_still_active) {
+                // Disk reads run without cs_wallet. A reorg notification may
+                // already have been processed while this block was being read.
+                // Recheck under cs_wallet so a stale receipt cannot be inserted
+                // after its disconnect callback. A later disconnect is serialized
+                // after this insertion by the same wallet lock.
+                if (!chain().findBlock(block_hash, FoundBlock().inActiveChain(block_still_active)) || !block_still_active) {
                     // Abort scan if current block is no longer active, to prevent
                     // marking transactions as coming from the wrong block.
                     result.last_failed_block = block_hash;

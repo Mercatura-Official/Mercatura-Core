@@ -9,15 +9,20 @@
 
 #include <optional>
 
+namespace mercaweave { class IsolatedExecution; }
+
 namespace node {
 /**
  * Holds an analysis of one input from a PSBT
  */
 struct PSBTInputAnalysis {
-    bool has_utxo; //!< Whether we have UTXO information for this input
-    bool is_final; //!< Whether the input has all required information including signatures
-    PSBTRole next; //!< Which of the BIP 174 roles needs to handle this input next
+    bool has_utxo{false}; //!< Whether we have UTXO information for this input
+    bool is_final{false}; //!< Whether the input has all required information including signatures
+    PSBTRole next{PSBTRole::UPDATER}; //!< Which of the BIP 174 roles needs to handle this input next
 
+    std::string native_type; //!< Native ownership type, never a classical key identifier
+    std::vector<std::string> missing_native; //!< Named public metadata / authorization requirements
+    std::optional<uint32_t> group_anchor; //!< Transaction input index sharing group authorization
     std::vector<CKeyID> missing_pubkeys; //!< Pubkeys whose BIP32 derivation path is missing
     std::vector<CKeyID> missing_sigs;    //!< Pubkeys whose signatures are missing
     uint160 missing_redeem_script;       //!< Hash160 of redeem script, if missing
@@ -28,6 +33,7 @@ struct PSBTInputAnalysis {
  * Holds the results of AnalyzePSBT (miscellaneous information about a PSBT)
  */
 struct PSBTAnalysis {
+    std::optional<size_t> estimated_fee_size; //!< Full-byte effective fee-accounting size
     std::optional<size_t> estimated_vsize;      //!< Estimated BIP141 virtual size of the transaction
     std::optional<CFeeRate> estimated_feerate;  //!< Estimated Mercatura feerate using full serialized fee size
     std::optional<CAmount> fee;                 //!< Amount of fee being paid by the transaction
@@ -37,6 +43,7 @@ struct PSBTAnalysis {
 
     void SetInvalid(std::string err_msg)
     {
+        estimated_fee_size = std::nullopt;
         estimated_vsize = std::nullopt;
         estimated_feerate = std::nullopt;
         fee = std::nullopt;
@@ -52,7 +59,7 @@ struct PSBTAnalysis {
  * @param[in] psbtx the PSBT to analyze
  * @return A PSBTAnalysis with information about the provided PSBT.
  */
-PSBTAnalysis AnalyzePSBT(PartiallySignedTransaction psbtx);
+PSBTAnalysis AnalyzePSBT(PartiallySignedTransaction psbtx, const mercaweave::IsolatedExecution* execution = nullptr);
 } // namespace node
 
 #endif // BITCOIN_NODE_PSBT_H

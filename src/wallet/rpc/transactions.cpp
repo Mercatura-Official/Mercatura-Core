@@ -74,6 +74,8 @@ struct tallyitem
 
 static UniValue ListReceived(const CWallet& wallet, const UniValue& params, const bool by_label, const bool include_immature_coinbase) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
 {
+    EnsureWalletAccountingComplete(wallet);
+
     // Minimum confirmations
     int nMinDepth = 1;
     if (!params[0].isNull())
@@ -119,7 +121,7 @@ static UniValue ListReceived(const CWallet& wallet, const UniValue& params, cons
                 continue;
 
             tallyitem& item = mapTally[address];
-            item.nAmount += txout.nValue;
+            item.nAmount = CheckedAddReceivedAmount(item.nAmount, txout.nValue);
             item.nConf = std::min(item.nConf, nDepth);
             item.txids.push_back(wtx.GetHash());
         }
@@ -145,7 +147,7 @@ static UniValue ListReceived(const CWallet& wallet, const UniValue& params, cons
 
         if (by_label) {
             tallyitem& _item = label_tally[label];
-            _item.nAmount += nAmount;
+            _item.nAmount = CheckedAddReceivedAmount(_item.nAmount, nAmount);
             _item.nConf = std::min(_item.nConf, nConf);
         } else {
             UniValue obj(UniValue::VOBJ);
@@ -491,12 +493,11 @@ RPCHelpMan listtransactions()
     if (nFrom < 0)
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Negative from");
 
+    const uint64_t count_with_skip{static_cast<uint64_t>(nCount) + static_cast<uint64_t>(nFrom)};
     std::vector<UniValue> ret;
     {
         LOCK(pwallet->cs_wallet);
-        if (pwallet->PQGroupAuthenticationPending()) {
-            throw JSONRPCError(RPC_WALLET_ERROR, "MercaWeave history incomplete: authentication or catch-up pending; see getwalletinfo.");
-        }
+        EnsureWalletAccountingComplete(*pwallet);
 
         const CWallet::TxItems & txOrdered = pwallet->wtxOrdered;
 
@@ -505,20 +506,18 @@ RPCHelpMan listtransactions()
         {
             CWalletTx *const pwtx = (*it).second;
             ListTransactions(*pwallet, *pwtx, 0, true, ret, filter_label);
-            if ((int)ret.size() >= (nCount+nFrom)) break;
+            if (ret.size() >= count_with_skip) break;
         }
     }
 
     // ret is newest to oldest
 
-    if (nFrom > (int)ret.size())
-        nFrom = ret.size();
-    if ((nFrom + nCount) > (int)ret.size())
-        nCount = ret.size() - nFrom;
+    const size_t from{std::min<size_t>(nFrom, ret.size())};
+    const size_t count{std::min<size_t>(nCount, ret.size() - from)};
 
     auto txs_rev_it{std::make_move_iterator(ret.rend())};
     UniValue result{UniValue::VARR};
-    result.push_backV(txs_rev_it - nFrom - nCount, txs_rev_it - nFrom); // Return oldest to newest
+    result.push_backV(txs_rev_it - from - count, txs_rev_it - from); // Return oldest to newest
     return result;
 },
     };
@@ -588,9 +587,7 @@ RPCHelpMan listsinceblock()
     wallet.BlockUntilSyncedToCurrentChain();
 
     LOCK(wallet.cs_wallet);
-    if (wallet.PQGroupAuthenticationPending()) {
-        throw JSONRPCError(RPC_WALLET_ERROR, "MercaWeave history incomplete: authentication or catch-up pending; see getwalletinfo.");
-    }
+    EnsureWalletAccountingComplete(wallet);
 
     std::optional<int> height;    // Height of the specified block or the common ancestor, if the block provided was in a deactivated chain.
     std::optional<int> altheight; // Height of the specified block, even if it's in a deactivated chain.
@@ -742,6 +739,7 @@ RPCHelpMan gettransaction()
     if (it == pwallet->mapWallet.end()) {
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid or non-wallet transaction id");
     }
+    EnsureWalletAccountingComplete(*pwallet);
     const CWalletTx& wtx = it->second;
 
     CAmount nCredit = CachedTxGetCredit(*pwallet, wtx, /*avoid_reuse=*/false);

@@ -5,6 +5,7 @@
 
 #include <consensus/mercatura_controller.h>
 #include <rpc/blockchain.h>
+#include <rpc/blockstats.h>
 
 #include <blockfilter.h>
 #include <chain.h>
@@ -1938,6 +1939,8 @@ static RPCHelpMan getblockstats()
     return RPCHelpMan{
         "getblockstats",
         "Compute per block statistics for a given window. All amounts are in Mercatura base units (cents).\n"
+                "Transaction sizes are serialized bytes; compatibility feerates remain per virtual byte, not full-byte fee-accounting rates.\n"
+                "total_out measures turnover and may exceed MAX_MONEY; an unrepresentable signed-64-bit total is an error when requested.\n"
                 "It won't work for some heights with pruning.\n",
                 {
                     {"hash_or_height", RPCArg::Type::NUM, RPCArg::Optional::NO, "The block hash or height of the target block",
@@ -2029,15 +2032,11 @@ static RPCHelpMan getblockstats()
     const bool do_calculate_weight = do_all || SetHasKeys(stats, "total_weight", "avgfeerate", "swtotal_weight", "avgfeerate", "feerate_percentiles", "minfeerate", "maxfeerate");
     const bool do_calculate_sw = do_all || SetHasKeys(stats, "swtxs", "swtotal_size", "swtotal_weight");
 
-    CAmount maxfee = 0;
-    CAmount maxfeerate = 0;
-    CAmount minfee = MAX_MONEY;
-    CAmount minfeerate = MAX_MONEY;
+    BlockStatsRange fees, feerates, txsizes;
+    const bool do_total_out = do_all || stats.contains("total_out");
     CAmount total_out = 0;
     CAmount totalfee = 0;
     int64_t inputs = 0;
-    int64_t maxtxsize = 0;
-    int64_t mintxsize = MAX_BLOCK_SERIALIZED_SIZE;
     int64_t outputs = 0;
     int64_t swtotal_size = 0;
     int64_t swtotal_weight = 0;
@@ -2079,7 +2078,7 @@ static RPCHelpMan getblockstats()
         }
 
         inputs += tx->vin.size(); // Don't count coinbase's fake input
-        total_out += tx_total_out; // Don't count coinbase reward
+        if (do_total_out) total_out = CheckedBlockStatsOutputTotal(total_out, tx_total_out); // Exclude coinbase
 
         int64_t tx_size = 0;
         if (do_calculate_size) {
@@ -2088,8 +2087,7 @@ static RPCHelpMan getblockstats()
             if (do_mediantxsize) {
                 txsize_array.push_back(tx_size);
             }
-            maxtxsize = std::max(maxtxsize, tx_size);
-            mintxsize = std::min(mintxsize, tx_size);
+            txsizes.Observe(tx_size);
             total_size += tx_size;
         }
 
@@ -2122,8 +2120,7 @@ static RPCHelpMan getblockstats()
             if (do_medianfee) {
                 fee_array.push_back(txfee);
             }
-            maxfee = std::max(maxfee, txfee);
-            minfee = std::min(minfee, txfee);
+            fees.Observe(txfee);
             totalfee += txfee;
 
             // New feerate uses Mercatura base units per virtual byte instead of per serialized byte
@@ -2131,8 +2128,7 @@ static RPCHelpMan getblockstats()
             if (do_feerate_percentiles) {
                 feerate_array.emplace_back(feerate, weight);
             }
-            maxfeerate = std::max(maxfeerate, feerate);
-            minfeerate = std::min(minfeerate, feerate);
+            feerates.Observe(feerate);
         }
     }
 
@@ -2152,15 +2148,15 @@ static RPCHelpMan getblockstats()
     ret_all.pushKV("feerate_percentiles", std::move(feerates_res));
     ret_all.pushKV("height", pindex.nHeight);
     ret_all.pushKV("ins", inputs);
-    ret_all.pushKV("maxfee", maxfee);
-    ret_all.pushKV("maxfeerate", maxfeerate);
-    ret_all.pushKV("maxtxsize", maxtxsize);
+    ret_all.pushKV("maxfee", fees.maximum);
+    ret_all.pushKV("maxfeerate", feerates.maximum);
+    ret_all.pushKV("maxtxsize", txsizes.maximum);
     ret_all.pushKV("medianfee", CalculateTruncatedMedian(fee_array));
     ret_all.pushKV("mediantime", pindex.GetMedianTimePast());
     ret_all.pushKV("mediantxsize", CalculateTruncatedMedian(txsize_array));
-    ret_all.pushKV("minfee", (minfee == MAX_MONEY) ? 0 : minfee);
-    ret_all.pushKV("minfeerate", (minfeerate == MAX_MONEY) ? 0 : minfeerate);
-    ret_all.pushKV("mintxsize", mintxsize == MAX_BLOCK_SERIALIZED_SIZE ? 0 : mintxsize);
+    ret_all.pushKV("minfee", fees.minimum.value_or(0));
+    ret_all.pushKV("minfeerate", feerates.minimum.value_or(0));
+    ret_all.pushKV("mintxsize", txsizes.minimum.value_or(0));
     ret_all.pushKV("outs", outputs);
     CAmount reported_subsidy;
     if (pindex.nHeight == 0) {

@@ -9,6 +9,7 @@
 #include <consensus/amount.h>
 #include <consensus/validation.h>
 #include <core_io.h>
+#include <crypto/common.h>
 #include <index/txindex.h>
 #include <key_io.h>
 #include <node/blockstorage.h>
@@ -593,7 +594,9 @@ static RPCHelpMan combinerawtransaction()
         "combinerawtransaction",
         "Combine multiple partially signed transactions into one transaction.\n"
                 "The combined transaction may be another partially signed transaction or a \n"
-                "fully signed transaction.",
+                "fully signed transaction. Native Standard PQ and MercaWeave inputs are not supported.\n"
+                "Use compatible PSBTs for the same transaction with native wallet signing and group-aware finalization.\n"
+                "joinpsbts joins independent transactions and invalidates existing authorization.",
                 {
                     {"txs", RPCArg::Type::ARR, RPCArg::Optional::NO, "The hex strings of partially signed transactions",
                         {
@@ -623,6 +626,21 @@ static RPCHelpMan combinerawtransaction()
         throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "Missing transactions");
     }
 
+    // Authorization can differ, but signatures must refer to the same transaction.
+    const auto without_authorization = [](CMutableTransaction tx) {
+        for (auto& input : tx.vin) {
+            input.scriptSig.clear();
+            input.scriptWitness.SetNull();
+        }
+        return EncodeHexTx(CTransaction{tx});
+    };
+    const auto unsigned_tx = without_authorization(txVariants.front());
+    for (const auto& variant : txVariants) {
+        if (without_authorization(variant) != unsigned_tx) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Transactions must represent the same unsigned transaction apart from authorization");
+        }
+    }
+
     // mergedTx will end up with all the signatures; it
     // starts as a clone of the rawtx:
     CMutableTransaction mergedTx(txVariants[0]);
@@ -644,6 +662,20 @@ static RPCHelpMan combinerawtransaction()
         }
 
         view.SetBackend(viewDummy); // switch back to avoid locking mempool for too long
+    }
+
+    // Classify every authoritative prevout before generic extraction can alter
+    // any authorization. Empty or malformed witnesses cannot hide native inputs.
+    for (const auto& input : mergedTx.vin) {
+        const Coin& coin = view.AccessCoin(input.prevout);
+        if (coin.IsSpent()) {
+            throw JSONRPCError(RPC_VERIFY_ERROR, "Input not found or already spent");
+        }
+        int version;
+        std::vector<unsigned char> program;
+        if (coin.out.scriptPubKey.IsWitnessProgram(version, program) && (version == 2 || version == 3)) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "combinerawtransaction does not support native PQ or MercaWeave authorization; use the compatible PSBT workflow for the same transaction");
+        }
     }
 
     // Use CTransaction for the constant parts of the
@@ -1867,10 +1899,43 @@ static RPCHelpMan joinpsbts()
     merged_psbt.tx->version = best_version;
     merged_psbt.tx->nLockTime = best_locktime;
 
+    std::map<CExtPubKey, KeyOriginInfo> xpub_origins;
+    std::set<COutPoint> joined_prevouts;
     // Merge
     for (auto& psbt : psbtxs) {
+        // Resolve source-local MercaWeave references before changing indices.
+        // Public keys/nonces are reusable signing information; signatures are not.
+        std::vector<std::optional<std::vector<unsigned char>>> group_keys(psbt.inputs.size());
+        for (size_t i = 0; i < psbt.inputs.size(); ++i) {
+            const auto* key = mercaweave::psbt::Get(psbt.inputs[i], 3);
+            if (const auto* reference = mercaweave::psbt::Get(psbt.inputs[i], 2)) {
+                if (key || reference->size() != 4) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid MercaWeave input reference.");
+                const uint32_t anchor = ReadLE32(reference->data());
+                if (anchor >= i || mercaweave::psbt::Get(psbt.inputs[anchor], 2)) {
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid MercaWeave input reference.");
+                }
+                key = mercaweave::psbt::Get(psbt.inputs[anchor], 3);
+                if (!key) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid MercaWeave input reference.");
+            }
+            if (key) {
+                if (key->size() != 1952) throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid MercaWeave public key.");
+                group_keys[i] = *key;
+            }
+        }
         for (unsigned int i = 0; i < psbt.tx->vin.size(); ++i) {
-            if (!merged_psbt.AddInput(psbt.tx->vin[i], psbt.inputs[i])) {
+            auto& input = psbt.inputs[i];
+            input.m_proprietary.erase(MakeMercaturaPQPSBTProprietary(PSBT_MERCATURA_PQ_SIGNATURE, {}));
+            input.m_proprietary.erase(mercaweave::psbt::Field(4, {}));
+            input.m_tap_key_sig.clear();
+            input.m_tap_script_sigs.clear();
+            input.m_musig2_pubnonces.clear();
+            input.m_musig2_partial_sigs.clear();
+            if (group_keys[i]) {
+                input.m_proprietary.erase(mercaweave::psbt::Field(2, {}));
+                input.m_proprietary.erase(mercaweave::psbt::Field(3, {}));
+                mercaweave::psbt::Put(input, 3, *group_keys[i]);
+            }
+            if (!joined_prevouts.insert(psbt.tx->vin[i].prevout).second || !merged_psbt.AddInput(psbt.tx->vin[i], input)) {
                 throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("Input %s:%d exists in multiple PSBTs", psbt.tx->vin[i].prevout.hash.ToString(), psbt.tx->vin[i].prevout.n));
             }
         }
@@ -1878,13 +1943,26 @@ static RPCHelpMan joinpsbts()
             merged_psbt.AddOutput(psbt.tx->vout[i], psbt.outputs[i]);
         }
         for (auto& xpub_pair : psbt.m_xpubs) {
+            for (const auto& xpub : xpub_pair.second) {
+                const auto [it, inserted] = xpub_origins.emplace(xpub, xpub_pair.first);
+                if (!inserted && !(it->second == xpub_pair.first)) {
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Conflicting global extended public key origin.");
+                }
+            }
             if (!merged_psbt.m_xpubs.contains(xpub_pair.first)) {
                 merged_psbt.m_xpubs[xpub_pair.first] = xpub_pair.second;
             } else {
                 merged_psbt.m_xpubs[xpub_pair.first].insert(xpub_pair.second.begin(), xpub_pair.second.end());
             }
         }
-        merged_psbt.unknown.insert(psbt.unknown.begin(), psbt.unknown.end());
+        for (const auto& [key, value] : psbt.unknown) {
+            const auto [it, inserted] = merged_psbt.unknown.emplace(key, value);
+            if (!inserted && it->second != value) throw JSONRPCError(RPC_INVALID_PARAMETER, "Conflicting global unknown field.");
+        }
+        for (const auto& field : psbt.m_proprietary) {
+            const auto [it, inserted] = merged_psbt.m_proprietary.insert(field);
+            if (!inserted && it->value != field.value) throw JSONRPCError(RPC_INVALID_PARAMETER, "Conflicting global proprietary field.");
+        }
     }
 
     // Generate list of shuffled indices for shuffling inputs and outputs of the merged PSBT
@@ -1907,6 +1985,23 @@ static RPCHelpMan joinpsbts()
     for (int i : output_indices) {
         shuffled_psbt.AddOutput(merged_psbt.tx->vout[i], merged_psbt.outputs[i]);
     }
+    // Rebuild each group's anchor in final input order, including groups that
+    // occurred in multiple source PSBTs. Never reuse transaction-bound signatures.
+    std::map<std::vector<unsigned char>, uint32_t> anchors;
+    for (uint32_t i = 0; i < shuffled_psbt.inputs.size(); ++i) {
+        auto& input = shuffled_psbt.inputs[i];
+        if (const auto* key = mercaweave::psbt::Get(input, 3)) {
+            const auto [anchor, first] = anchors.emplace(*key, i);
+            if (!first) {
+                std::vector<unsigned char> reference(4);
+                WriteLE32(reference.data(), anchor->second);
+                input.m_proprietary.erase(mercaweave::psbt::Field(3, {}));
+                mercaweave::psbt::Put(input, 2, reference);
+            }
+        }
+    }
+    shuffled_psbt.m_xpubs = std::move(merged_psbt.m_xpubs);
+    shuffled_psbt.m_proprietary = std::move(merged_psbt.m_proprietary);
     shuffled_psbt.unknown.insert(merged_psbt.unknown.begin(), merged_psbt.unknown.end());
 
     DataStream ssTx{};
@@ -1932,7 +2027,9 @@ static RPCHelpMan analyzepsbt()
                         {RPCResult::Type::OBJ, "", "",
                         {
                             {RPCResult::Type::BOOL, "has_utxo", "Whether a UTXO is provided"},
-                            {RPCResult::Type::BOOL, "is_final", "Whether the input is finalized"},
+                            {RPCResult::Type::BOOL, "is_final", "Whether final authorization is verified under supplied prevout context"},
+                            {RPCResult::Type::STR, "native_type", /*optional=*/true, "standard_pq or mercaweave for identified native inputs"},
+                            {RPCResult::Type::NUM, "group_anchor", /*optional=*/true, "Input index sharing this verified group structure's authorization"},
                             {RPCResult::Type::OBJ, "missing", /*optional=*/true, "Things that are missing that are required to complete this input",
                             {
                                 {RPCResult::Type::ARR, "pubkeys", /*optional=*/true, "",
@@ -1945,12 +2042,16 @@ static RPCHelpMan analyzepsbt()
                                 }},
                                 {RPCResult::Type::STR_HEX, "redeemscript", /*optional=*/true, "Hash160 of the redeem script that is missing"},
                                 {RPCResult::Type::STR_HEX, "witnessscript", /*optional=*/true, "SHA256 of the witness script that is missing"},
+                                {RPCResult::Type::ARR, "native", /*optional=*/true, "Required native data: utxo, public_key, address_nonce, group_public_key_or_reference, group_context, prevout_context, signature or group_signature. Group signatures are shared by group_anchor.", {
+                                    {RPCResult::Type::STR, "requirement", "Required public metadata or authorization"},
+                                }},
                             }},
                             {RPCResult::Type::STR, "next", /*optional=*/true, "Role of the next person that this input needs to go to"},
                         }},
                     }},
-                    {RPCResult::Type::NUM, "estimated_vsize", /*optional=*/true, "Estimated vsize of the final signed transaction"},
-                    {RPCResult::Type::STR_AMOUNT, "estimated_feerate", /*optional=*/true, "Estimated feerate of the final signed transaction in " + CURRENCY_UNIT + "/kvB. Shown only if all UTXO slots in the PSBT have been filled"},
+                    {RPCResult::Type::NUM, "estimated_fee_size", /*optional=*/true, "Effective full-byte fee-accounting size, including sigop adjustment. Native fixed-shape estimates are exact when public ownership and group layout are known; omitted for insufficient, invalid or unsupported data."},
+                    {RPCResult::Type::NUM, "estimated_vsize", /*optional=*/true, "Compatibility virtual size, including sigop adjustment; not the full-byte fee size"},
+                    {RPCResult::Type::STR_AMOUNT, "estimated_feerate", /*optional=*/true, "Estimated feerate of the final signed transaction in " + CURRENCY_UNIT + " per 1,000 effective full-byte fee-accounting bytes, rounded down to cents. Requires sufficient UTXO and authorization-shape data"},
                     {RPCResult::Type::STR_AMOUNT, "fee", /*optional=*/true, "The transaction fee paid. Shown only if all UTXO slots in the PSBT have been filled"},
                     {RPCResult::Type::STR, "next", "Role of the next person that this psbt needs to go to"},
                     {RPCResult::Type::STR, "error", /*optional=*/true, "Error message (if there is one)"},
@@ -1968,7 +2069,13 @@ static RPCHelpMan analyzepsbt()
         throw JSONRPCError(RPC_DESERIALIZATION_ERROR, strprintf("TX decode failed %s", error));
     }
 
-    PSBTAnalysis psbta = AnalyzePSBT(psbtx);
+    std::shared_ptr<const mercaweave::IsolatedExecution> execution;
+    if (mercaweave::psbt::HasGroupInputs(psbtx)) {
+        auto& chainman = EnsureChainman(EnsureAnyNodeContext(request.context));
+        LOCK(cs_main);
+        execution = mercaweave::IsolatedExecution::ForConsensus(chainman.GetConsensus(), chainman.ActiveChain().Height());
+    }
+    PSBTAnalysis psbta = AnalyzePSBT(psbtx, execution.get());
 
     UniValue result(UniValue::VOBJ);
     UniValue inputs_result(UniValue::VARR);
@@ -2000,6 +2107,13 @@ static RPCHelpMan analyzepsbt()
             }
             missing.pushKV("signatures", std::move(missing_sigs_univ));
         }
+        if (!input.native_type.empty()) input_univ.pushKV("native_type", input.native_type);
+        if (input.group_anchor) input_univ.pushKV("group_anchor", *input.group_anchor);
+        if (!input.missing_native.empty()) {
+            UniValue native{UniValue::VARR};
+            for (const auto& requirement : input.missing_native) native.push_back(requirement);
+            missing.pushKV("native", std::move(native));
+        }
         if (!missing.getKeys().empty()) {
             input_univ.pushKV("missing", std::move(missing));
         }
@@ -2007,6 +2121,7 @@ static RPCHelpMan analyzepsbt()
     }
     if (!inputs_result.empty()) result.pushKV("inputs", std::move(inputs_result));
 
+    if (psbta.estimated_fee_size) result.pushKV("estimated_fee_size", *psbta.estimated_fee_size);
     if (psbta.estimated_vsize != std::nullopt) {
         result.pushKV("estimated_vsize", *psbta.estimated_vsize);
     }
@@ -2031,7 +2146,10 @@ RPCHelpMan descriptorprocesspsbt()
     return RPCHelpMan{
         "descriptorprocesspsbt",
         "Update all segwit inputs in a PSBT with information from output descriptors, the UTXO set or the mempool. \n"
-                "Then, sign the inputs we are able to with information from the output descriptors. ",
+                "Then, sign the inputs we are able to with information from the output descriptors.\n"
+                "Descriptor metadata processing does not derive or recover native PQ private keys.\n"
+                "Completion requires verified authorization and available prevout context. MercaWeave uses the existing group-aware finalizer.\n"
+                "With finalize=false, the returned PSBT retains partial signatures; completion and hex are checked on a copy.",
                 {
                     {"psbt", RPCArg::Type::STR, RPCArg::Optional::NO, "The transaction base64 string"},
                     {"descriptors", RPCArg::Type::ARR, RPCArg::Optional::NO, "An array of either strings or objects", {
@@ -2078,30 +2196,36 @@ RPCHelpMan descriptorprocesspsbt()
     bool bip32derivs = request.params[3].isNull() ? true : request.params[3].get_bool();
     bool finalize = request.params[4].isNull() ? true : request.params[4].get_bool();
 
-    const PartiallySignedTransaction& psbtx = ProcessPSBT(
+    PartiallySignedTransaction psbtx = ProcessPSBT(
         request.params[0].get_str(),
         request.context,
         HidingSigningProvider(&provider, /*hide_secret=*/false, !bip32derivs),
         sighash_type,
         finalize);
 
-    // Check whether or not all of the inputs are now signed
-    bool complete = true;
-    for (const auto& input : psbtx.inputs) {
-        complete &= PSBTInputSigned(input);
+    // Final fields are caller-controlled, not a completion invariant. Verify
+    // through the existing finalizers, including transaction-wide group context.
+    CMutableTransaction mtx;
+    auto candidate = psbtx;
+    bool complete = false;
+    if (mercaweave::psbt::HasGroupInputs(candidate)) {
+        const auto context = MercaWeaveRPCContext(request, candidate);
+        complete = FinalizeAndExtractPSBT(candidate, mtx, *context.execution, context.spent);
+    } else {
+        complete = FinalizeAndExtractPSBT(candidate, mtx);
+        const auto txdata = PrecomputePSBTData(candidate);
+        for (unsigned int i = 0; complete && i < candidate.inputs.size(); ++i) {
+            complete = PSBTInputSignedAndVerified(candidate, i, &txdata);
+        }
     }
+    if (finalize) psbtx = std::move(candidate);
 
     DataStream ssTx{};
     ssTx << psbtx;
-
     UniValue result(UniValue::VOBJ);
-
     result.pushKV("psbt", EncodeBase64(ssTx));
     result.pushKV("complete", complete);
     if (complete) {
-        CMutableTransaction mtx;
-        PartiallySignedTransaction psbtx_copy = psbtx;
-        CHECK_NONFATAL(FinalizeAndExtractPSBT(psbtx_copy, mtx));
         DataStream ssTx_final;
         ssTx_final << TX_WITH_WITNESS(mtx);
         result.pushKV("hex", HexStr(ssTx_final));

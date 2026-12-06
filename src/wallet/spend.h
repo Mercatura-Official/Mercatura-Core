@@ -99,9 +99,12 @@ struct CoinFilterParams {
     bool check_version_trucness{true};
 };
 
-/**
- * Populate the CoinsResult struct with vectors of available COutputs, organized by OutputType.
- */
+/** During incomplete grouped recovery, validate known authenticated candidates
+ * against one active-chain/mempool snapshot. Does not update wallet history. */
+std::set<COutPoint> GetUnavailablePQGroupInputs(const CWallet& wallet, const std::vector<COutPoint>& inputs, const CCoinControl* coin_control = nullptr)
+    EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet);
+
+/** Populate available outputs by type, respecting wallet policy and recovery availability. */
 CoinsResult AvailableCoins(const CWallet& wallet,
                            const CCoinControl* coinControl = nullptr,
                            std::optional<CFeeRate> feerate = std::nullopt,

@@ -6,6 +6,8 @@
 #define BITCOIN_NODE_COIN_H
 
 #include <map>
+#include <optional>
+#include <primitives/transaction_identifier.h>
 
 class COutPoint;
 class Coin;
@@ -20,8 +22,10 @@ struct NodeContext;
  *
  * @param[in] node The node context to use for lookup
  * @param[in,out] coins map to fill
+ * @param[in] check_mempool_spends exclude outputs currently spent in the mempool
+ * @param[in] replacing_txid allow spends by this specific replacement target
  */
-void FindCoins(const node::NodeContext& node, std::map<COutPoint, Coin>& coins);
+void FindCoins(const node::NodeContext& node, std::map<COutPoint, Coin>& coins, bool check_mempool_spends = false, const std::optional<Txid>& replacing_txid = std::nullopt);
 } // namespace node
 
 #endif // BITCOIN_NODE_COIN_H

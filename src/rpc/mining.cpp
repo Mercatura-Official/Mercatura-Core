@@ -26,6 +26,7 @@
 #include <policy/ephemeral_policy.h>
 #include <pow.h>
 #include <rpc/blockchain.h>
+#include <rpc/block_validation_catcher.h>
 #include <rpc/mining.h>
 #include <rpc/server.h>
 #include <rpc/server_util.h>
@@ -267,6 +268,17 @@ static bool getScriptFromDescriptor(std::string_view descriptor, CScript& script
     return true;
 }
 
+static uint64_t GetGenerateMaxTries(const RPCHelpMan& self)
+{
+    try {
+        // UniValue's unsigned integer parser checks the entire numeric text
+        // and range, rejecting negatives, fractions and overflow before mining.
+        return self.Arg<uint64_t>("maxtries");
+    } catch (const std::runtime_error&) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "maxtries must be an integer between 0 and 18446744073709551615.");
+    }
+}
+
 static RPCHelpMan generatetodescriptor()
 {
     return RPCHelpMan{
@@ -275,7 +287,7 @@ static RPCHelpMan generatetodescriptor()
         {
             {"num_blocks", RPCArg::Type::NUM, RPCArg::Optional::NO, "How many blocks are generated."},
             {"descriptor", RPCArg::Type::STR, RPCArg::Optional::NO, "The descriptor to send the newly generated bitcoin to."},
-            {"maxtries", RPCArg::Type::NUM, RPCArg::Default{DEFAULT_MAX_TRIES}, "How many iterations to try."},
+            {"maxtries", RPCArg::Type::NUM, RPCArg::Default{DEFAULT_MAX_TRIES}, "How many iterations to try (integer, 0 to 18446744073709551615)."},
         },
         RPCResult{
             RPCResult::Type::ARR, "", "hashes of blocks generated",
@@ -288,7 +300,7 @@ static RPCHelpMan generatetodescriptor()
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
 {
     const auto num_blocks{self.Arg<int>("num_blocks")};
-    const auto max_tries{self.Arg<uint64_t>("maxtries")};
+    const auto max_tries{GetGenerateMaxTries(self)};
 
     CScript coinbase_output_script;
     std::string error;
@@ -319,7 +331,7 @@ static RPCHelpMan generatetoaddress()
          {
              {"nblocks", RPCArg::Type::NUM, RPCArg::Optional::NO, "How many blocks are generated."},
              {"address", RPCArg::Type::STR, RPCArg::Optional::NO, "The address to send the newly generated bitcoin to."},
-             {"maxtries", RPCArg::Type::NUM, RPCArg::Default{DEFAULT_MAX_TRIES}, "How many iterations to try."},
+             {"maxtries", RPCArg::Type::NUM, RPCArg::Default{DEFAULT_MAX_TRIES}, "How many iterations to try (integer, 0 to 18446744073709551615)."},
          },
          RPCResult{
              RPCResult::Type::ARR, "", "hashes of blocks generated",
@@ -335,7 +347,7 @@ static RPCHelpMan generatetoaddress()
         [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
 {
     const int num_blocks{request.params[0].getInt<int>()};
-    const uint64_t max_tries{request.params[2].isNull() ? DEFAULT_MAX_TRIES : request.params[2].getInt<int>()};
+    const uint64_t max_tries{GetGenerateMaxTries(self)};
 
     CTxDestination destination = DecodeDestination(request.params[1].get_str());
     if (!IsValidDestination(destination)) {
@@ -1164,24 +1176,6 @@ static RPCHelpMan getblocktemplate()
     };
 }
 
-class submitblock_StateCatcher final : public CValidationInterface
-{
-public:
-    uint256 hash;
-    bool found{false};
-    BlockValidationState state;
-
-    explicit submitblock_StateCatcher(const uint256 &hashIn) : hash(hashIn), state() {}
-
-protected:
-    void BlockChecked(const std::shared_ptr<const CBlock>& block, const BlockValidationState& stateIn) override
-    {
-        if (block->GetHash() != hash) return;
-        found = true;
-        state = stateIn;
-    }
-};
-
 static RPCHelpMan submitblock()
 {
     // We allow 2 arguments for compliance with BIP22. Argument 2 is ignored.
@@ -1220,17 +1214,22 @@ static RPCHelpMan submitblock()
     }
 
     bool new_block;
-    auto sc = std::make_shared<submitblock_StateCatcher>(block.GetHash());
-    CHECK_NONFATAL(chainman.m_options.signals)->RegisterSharedValidationInterface(sc);
-    bool accepted = chainman.ProcessNewBlock(blockptr, /*force_processing=*/true, /*min_pow_checked=*/true, /*new_block=*/&new_block);
-    CHECK_NONFATAL(chainman.m_options.signals)->UnregisterSharedValidationInterface(sc);
+    auto sc = std::make_shared<SubmitBlockStateCatcher>(blockptr);
+    bool accepted;
+    {
+        ScopedValidationInterfaceRegistration registration{*CHECK_NONFATAL(chainman.m_options.signals), sc};
+        accepted = chainman.ProcessNewBlock(blockptr, /*force_processing=*/true, /*min_pow_checked=*/true, /*new_block=*/&new_block);
+    }
+    // Unregistration is nonblocking. Snapshot publication uses its own leaf
+    // mutex, independent of registration and validation lock lifetimes.
+    const auto state = sc->GetState();
     if (!new_block && accepted) {
         return "duplicate";
     }
-    if (!sc->found) {
+    if (!state) {
         return "inconclusive";
     }
-    return BIP22ValidationResult(sc->state);
+    return BIP22ValidationResult(*state);
 },
     };
 }

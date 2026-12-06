@@ -9,7 +9,7 @@
 #include <validation.h>
 
 namespace node {
-void FindCoins(const NodeContext& node, std::map<COutPoint, Coin>& coins)
+void FindCoins(const NodeContext& node, std::map<COutPoint, Coin>& coins, bool check_mempool_spends, const std::optional<Txid>& replacing_txid)
 {
     assert(node.mempool);
     assert(node.chainman);
@@ -17,7 +17,10 @@ void FindCoins(const NodeContext& node, std::map<COutPoint, Coin>& coins)
     CCoinsViewCache& chain_view = node.chainman->ActiveChainstate().CoinsTip();
     CCoinsViewMemPool mempool_view(&chain_view, *node.mempool);
     for (auto& [outpoint, coin] : coins) {
-        if (auto c{mempool_view.GetCoin(outpoint)}) {
+        const auto* spender = check_mempool_spends ? node.mempool->GetConflictTx(outpoint) : nullptr;
+        if (spender && (!replacing_txid || spender->GetHash() != *replacing_txid)) {
+            coin.Clear();
+        } else if (auto c{mempool_view.GetCoin(outpoint)}) {
             coin = std::move(*c);
         } else {
             coin.Clear(); // Either the coin is not in the CCoinsViewCache or is spent

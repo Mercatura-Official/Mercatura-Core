@@ -11,6 +11,7 @@
 #include <rpc/util.h>
 #include <univalue.h>
 #include <util/translation.h>
+#include <util/overflow.h>
 #include <wallet/context.h>
 #include <wallet/receive.h>
 #include <wallet/rpc/util.h>
@@ -529,13 +530,35 @@ RPCHelpMan simulaterawtransaction()
 
     const auto& txs = request.params[0].get_array();
     CAmount changes{0};
-    std::map<COutPoint, CAmount> new_utxos; // UTXO:s that were made available in transaction array
+    std::map<COutPoint, CTxOut> new_utxos; // Full values, including non-owned simulated outputs.
     std::set<COutPoint> spent;
+    const auto add_money = [](CAmount total, CAmount value) {
+        const auto sum = CheckedAdd(total, value);
+        if (!MoneyRange(value) || !sum || !MoneyRange(*sum)) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, "Transaction amount out of range.");
+        }
+        return *sum;
+    };
+
+    // Ownership must be authenticated, but complete history is unnecessary:
+    // every input below supplies its authoritative live or simulated prevout.
+    const auto is_mine = [&](const CTxOut& output) {
+        if (wallet.IsPQGroupPending(output.scriptPubKey)) {
+            throw JSONRPCError(RPC_WALLET_ERROR, "MercaWeave ownership authentication pending; see getwalletinfo.");
+        }
+        return wallet.IsMine(output);
+    };
 
     for (size_t i = 0; i < txs.size(); ++i) {
         CMutableTransaction mtx;
         if (!DecodeHexTx(mtx, txs[i].get_str(), /*try_no_witness=*/ true, /*try_witness=*/ true)) {
             throw JSONRPCError(RPC_DESERIALIZATION_ERROR, "Transaction hex string decoding failure.");
+        }
+
+        CAmount value_out{0}, credit{0};
+        for (const auto& output : mtx.vout) {
+            value_out = add_money(value_out, output.nValue);
+            if (is_mine(output)) credit = add_money(credit, output.nValue);
         }
 
         // Fetch previous transactions (inputs)
@@ -547,20 +570,30 @@ RPCHelpMan simulaterawtransaction()
 
         // Fetch debit; we are *spending* these; if the transaction is signed and
         // broadcast, we will lose everything in these
+        CAmount value_in{0}, debit{0};
         for (const auto& txin : mtx.vin) {
             const auto& outpoint = txin.prevout;
             if (spent.contains(outpoint)) {
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Transaction(s) are spending the same output more than once");
             }
+            CAmount input_value, input_debit;
             if (new_utxos.contains(outpoint)) {
-                changes -= new_utxos.at(outpoint);
+                const auto& output = new_utxos.at(outpoint);
+                input_value = output.nValue;
+                input_debit = is_mine(output) ? input_value : 0;
                 new_utxos.erase(outpoint);
             } else {
                 if (coins.at(outpoint).IsSpent()) {
                     throw JSONRPCError(RPC_INVALID_PARAMETER, "One or more transaction inputs are missing or have been spent already");
                 }
-                changes -= wallet.GetDebit(txin);
+                input_value = coins.at(outpoint).out.nValue;
+                input_debit = is_mine(coins.at(outpoint).out) ? input_value : 0;
             }
+            value_in = add_money(value_in, input_value);
+            if (!MoneyRange(input_debit) || input_debit > input_value) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Wallet input amount out of range.");
+            }
+            debit = add_money(debit, input_debit);
             spent.insert(outpoint);
         }
 
@@ -572,9 +605,13 @@ RPCHelpMan simulaterawtransaction()
         const auto& hash = mtx.GetHash();
         for (size_t i = 0; i < mtx.vout.size(); ++i) {
             const auto& txout = mtx.vout[i];
-            bool is_mine = wallet.IsMine(txout);
-            changes += new_utxos[COutPoint(hash, i)] = is_mine ? txout.nValue : 0;
+            new_utxos[COutPoint(hash, i)] = txout;
         }
+        // Each side is in [0, MAX_MONEY], so this signed difference is safe.
+        // The package total may exceed MAX_MONEY; only CAmount bounds apply.
+        const auto updated = CheckedAdd(changes, credit - debit);
+        if (!updated) throw JSONRPCError(RPC_INVALID_PARAMETER, "Simulated balance change overflow.");
+        changes = *updated;
     }
 
     UniValue result(UniValue::VOBJ);
@@ -652,7 +689,7 @@ RPCHelpMan gethdkeys()
         {
             {"options", RPCArg::Type::OBJ_NAMED_PARAMS, RPCArg::Optional::OMITTED, "", {
                 {"active_only", RPCArg::Type::BOOL, RPCArg::Default{false}, "Show the keys for only active descriptors"},
-                {"private", RPCArg::Type::BOOL, RPCArg::Default{false}, "Show private keys"}
+                {"private", RPCArg::Type::BOOL, RPCArg::Default{false}, "Show available private keys. Public-only entries remain listed with has_private=false and no xprv."}
             }},
         },
         RPCResult{RPCResult::Type::ARR, "", "", {
@@ -660,7 +697,7 @@ RPCHelpMan gethdkeys()
                 {RPCResult::Type::OBJ, "", "", {
                     {RPCResult::Type::STR, "xpub", "The extended public key"},
                     {RPCResult::Type::BOOL, "has_private", "Whether the wallet has the private key for this xpub"},
-                    {RPCResult::Type::STR, "xprv", /*optional=*/true, "The extended private key if \"private\" is true"},
+                    {RPCResult::Type::STR, "xprv", /*optional=*/true, "The extended private key if \"private\" is true and the private key is available"},
                     {RPCResult::Type::ARR, "descriptors", "Array of descriptor objects that use this HD key",
                     {
                         {RPCResult::Type::OBJ, "", "", {
@@ -735,8 +772,12 @@ RPCHelpMan gethdkeys()
                 UniValue xpub_info(UniValue::VOBJ);
                 xpub_info.pushKV("xpub", EncodeExtPubKey(xpub));
                 xpub_info.pushKV("has_private", has_xprv);
-                if (priv) {
-                    xpub_info.pushKV("xprv", EncodeExtKey(wallet_xprvs.at(xpub)));
+                if (priv && has_xprv) {
+                    const auto it = wallet_xprvs.find(xpub);
+                    if (it == wallet_xprvs.end()) {
+                        throw JSONRPCError(RPC_WALLET_ERROR, "Private key for an HD public key is unavailable.");
+                    }
+                    xpub_info.pushKV("xprv", EncodeExtKey(it->second));
                 }
                 xpub_info.pushKV("descriptors", std::move(descriptors));
 

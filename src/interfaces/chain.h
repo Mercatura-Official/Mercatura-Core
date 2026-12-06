@@ -174,7 +174,9 @@ public:
     //! Look up unspent output information. Returns coins in the mempool and in
     //! the current chain UTXO set. Iterates through all the keys in the map and
     //! populates the values.
-    virtual void findCoins(std::map<COutPoint, Coin>& coins) = 0;
+    //! When check_mempool_spends is true, exclude mempool spends except the
+    //! specifically identified transaction being replaced.
+    virtual void findCoins(std::map<COutPoint, Coin>& coins, bool check_mempool_spends = false, const std::optional<Txid>& replacing_txid = std::nullopt) = 0;
 
     //! Estimate fraction of total transactions verified if blocks up to
     //! the specified block hash are verified.

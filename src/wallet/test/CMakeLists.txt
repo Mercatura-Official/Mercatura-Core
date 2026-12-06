@@ -10,6 +10,8 @@ target_sources(test_bitcoin
     wallet_test_fixture.cpp
     db_tests.cpp
     encryption_persistence_tests.cpp
+    recovery_accounting_tests.cpp
+    rpc_correctness_tests.cpp
     coinselector_tests.cpp
     coinselection_tests.cpp
     feebumper_tests.cpp
@@ -17,6 +19,7 @@ target_sources(test_bitcoin
     init_tests.cpp
     mining_tests.cpp
     ismine_tests.cpp
+    psbt_analysis_tests.cpp
     psbt_wallet_tests.cpp
     scriptpubkeyman_tests.cpp
     spend_tests.cpp

@@ -36,6 +36,7 @@
 #include <wallet/coincontrol.h>
 #include <wallet/context.h>
 #include <wallet/receive.h>
+#include <wallet/rpc/wallet.h>
 #include <wallet/spend.h>
 #include <wallet/test/util.h>
 #include <wallet/test/wallet_test_fixture.h>
@@ -663,6 +664,41 @@ BOOST_FIXTURE_TEST_CASE(mercatura_pq_wallet_encryption_lifecycle, TestingSetup)
 
 BOOST_FIXTURE_TEST_CASE(mercaweave_pending_recovery_and_unlock_diagnostics, TestingSetup)
 {
+    // Call every affected RPC against deterministic recovery transitions. The
+    // critical regression is verified authentication with catch-up still pending.
+    CRPCTable rpc;
+    for (const auto& command : GetWalletRPCCommands()) rpc.appendCommand(command.name, &command);
+    if (RPCIsInWarmup(nullptr)) SetRPCWarmupFinished();
+    auto check_accounting = [&](const std::shared_ptr<CWallet>& target, bool complete) {
+        WalletContext context;
+        context.chain = m_node.chain.get();
+        context.args = &m_args;
+        { LOCK(context.wallets_mutex); context.wallets.push_back(target); }
+        for (const auto* method : {"getbalance", "getbalances", "listtransactions", "listsinceblock"}) {
+            JSONRPCRequest request;
+            request.context = &context;
+            request.strMethod = method;
+            request.params = UniValue{UniValue::VARR};
+            BOOST_TEST_CONTEXT(method) {
+                if (complete) {
+                    BOOST_CHECK_NO_THROW(rpc.execute(request));
+                } else {
+                    BOOST_CHECK_EXCEPTION(rpc.execute(request), UniValue, [](const UniValue& error) {
+                        return error["code"].getInt<int>() == RPC_WALLET_ERROR &&
+                            error["message"].get_str().find("incomplete") != std::string::npos;
+                    });
+                }
+            }
+        }
+    };
+    auto ordinary = std::make_shared<CWallet>(m_node.chain.get(), "ordinary-pq", CreateMockableWalletDatabase());
+    {
+        LOCK(ordinary->cs_wallet);
+        ordinary->SetWalletFlag(WALLET_FLAG_DESCRIPTORS | WALLET_FLAG_BLANK_WALLET);
+        BOOST_REQUIRE(ordinary->InitializeMercaturaPQWallet());
+        ordinary->SetLastBlockProcessed(0, Params().GetConsensus().hashGenesisBlock);
+    }
+    check_accounting(ordinary, true);
     const SecureString passphrase{"disposable-group-recovery"};
     CKeyingMaterial seed(32, 0x42);
     CScript native_script;
@@ -689,6 +725,10 @@ BOOST_FIXTURE_TEST_CASE(mercaweave_pending_recovery_and_unlock_diagnostics, Test
         BOOST_REQUIRE(original->LoadPQGroupRecords(records));
         BOOST_REQUIRE(original->EncryptWallet(passphrase));
     }
+    WITH_LOCK(original->cs_wallet, original->SetLastBlockProcessed(0, Params().GetConsensus().hashGenesisBlock));
+    original->CatchUpPQGroups();
+    BOOST_REQUIRE(!original->PQGroupCatchupPending());
+    check_accounting(original, true); // Fully qualified grouped wallet, locked.
     // Simulate a pre-migration encrypted wallet; an unsigned legacy range
     // must still require one successful authentication.
     BOOST_REQUIRE(original->GetDatabase().MakeBatch()->Erase(DBKeys::PQGROUP_MONITORING));
@@ -706,12 +746,13 @@ BOOST_FIXTURE_TEST_CASE(mercaweave_pending_recovery_and_unlock_diagnostics, Test
         bilingual_str error;
         std::vector<bilingual_str> warnings;
         BOOST_REQUIRE(wallet->PopulateWalletFromDB(error, warnings) == DBErrors::LOAD_OK);
-        wallet->SetLastBlockProcessed(0, Params().GetConsensus().hashGenesisBlock);
+        WITH_LOCK(wallet->cs_wallet, wallet->SetLastBlockProcessed(0, Params().GetConsensus().hashGenesisBlock));
         return wallet;
     };
     auto wallet = load(std::move(database));
     BOOST_CHECK(wallet->PQGroupAuthenticationPending());
     BOOST_CHECK(wallet->PQGroupCatchupPending());
+    check_accounting(wallet, false);
     wallet->CatchUpPQGroups(); // Unauthenticated records cannot initiate discovery.
     BOOST_CHECK(wallet->PQGroupCatchupPending());
     BOOST_CHECK(!wallet->Unlock(SecureString{"wrong"}));
@@ -728,6 +769,8 @@ BOOST_FIXTURE_TEST_CASE(mercaweave_pending_recovery_and_unlock_diagnostics, Test
     BOOST_REQUIRE(wallet->Lock());
     BOOST_CHECK(WITH_LOCK(wallet->cs_wallet, return wallet->IsMine(native_script)));
     BOOST_CHECK(!wallet->PQGroupAuthenticationPending());
+    BOOST_CHECK(wallet->PQGroupCatchupPending());
+    check_accounting(wallet, false); // Authentication complete, history incomplete.
     // Simulate unavailable/pruned block data without deleting fixture files.
     CBlockIndex* tip;
     unsigned int status;
@@ -741,6 +784,7 @@ BOOST_FIXTURE_TEST_CASE(mercaweave_pending_recovery_and_unlock_diagnostics, Test
     { LOCK(cs_main); tip->nStatus = status; }
     BOOST_CHECK(wallet->PQGroupCatchupPending());
     BOOST_CHECK(!wallet->PQGroupCatchupError().empty());
+    check_accounting(wallet, false); // Required historical block unavailable.
     // Interrupted recovery and database failure must retain the old boundary.
     int live_notifications{0};
     int live_attempts{0};
@@ -750,6 +794,7 @@ BOOST_FIXTURE_TEST_CASE(mercaweave_pending_recovery_and_unlock_diagnostics, Test
     auto interrupt = wallet->ShowProgress.connect([&](const std::string&, int progress) {
         if (progress != 0) return;
         ++live_attempts;
+        check_accounting(wallet, false); // Active scan has not completed discovery.
         CMutableTransaction live;
         live.vin.emplace_back(COutPoint{Txid::FromUint256(uint256{1}), 0});
         live.vout.emplace_back(COIN, native_script);
@@ -768,15 +813,18 @@ BOOST_FIXTURE_TEST_CASE(mercaweave_pending_recovery_and_unlock_diagnostics, Test
     BOOST_CHECK_EQUAL(live_attempts, 1);
     BOOST_CHECK_MESSAGE(live_notifications == 1, "live notifications=" << live_notifications << "; recovery error=" << wallet->PQGroupCatchupError());
     BOOST_CHECK(wallet->PQGroupCatchupPending());
+    check_accounting(wallet, false); // Interrupted scan.
     int background_progress{0};
     auto progress_handler = wallet->ShowProgress.connect([&](const std::string&, int) { ++background_progress; });
     GetMockableDatabase(*wallet).m_pass = false;
     wallet->CatchUpPQGroups();
     GetMockableDatabase(*wallet).m_pass = true;
     BOOST_CHECK(wallet->PQGroupCatchupPending());
+    check_accounting(wallet, false); // Cursor persistence failed.
     wallet->CatchUpPQGroups();
     BOOST_CHECK(!wallet->PQGroupCatchupPending());
     BOOST_CHECK(wallet->PQGroupCatchupError().empty());
+    check_accounting(wallet, true);
     BOOST_CHECK(wallet->IsLocked());
     CBlockLocator cursor;
     BOOST_REQUIRE(WalletBatch(wallet->GetDatabase()).ReadPQGroupCatchup(cursor));
@@ -789,8 +837,10 @@ BOOST_FIXTURE_TEST_CASE(mercaweave_pending_recovery_and_unlock_diagnostics, Test
     BOOST_CHECK(!restarted->PQGroupAuthenticationPending());
     BOOST_CHECK(restarted->IsLocked());
     BOOST_CHECK(!WITH_LOCK(restarted->cs_wallet, return restarted->HasMercaturaPQPlaintextSeed()));
+    check_accounting(restarted, false); // Certificate is valid but cursor must be replayed.
     restarted->CatchUpPQGroups();
     BOOST_CHECK(!restarted->PQGroupCatchupPending());
+    check_accounting(restarted, true);
     BOOST_CHECK_EQUAL(background_progress, 0);
     progress_handler.disconnect();
 

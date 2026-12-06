@@ -1440,6 +1440,11 @@ RPCHelpMan sendall()
 
             const bool rbf{options.exists("replaceable") ? options["replaceable"].get_bool() : pwallet->m_signal_rbf};
 
+            LOCK(pwallet->cs_wallet);
+            // Explicit inputs do not promise wallet-wide discovery. An omitted
+            // input list does, so reject before constructing or signing a sweep.
+            if (!options.exists("inputs")) EnsureWalletAccountingComplete(*pwallet);
+
             FeeCalculation fee_calc_out;
             CFeeRate fee_rate{GetMinimumFeeRate(*pwallet, coin_control, &fee_calc_out)};
             // Do not, ever, assume that it's fine to change the fee rate if the user has explicitly
@@ -1453,7 +1458,6 @@ RPCHelpMan sendall()
             }
 
             CMutableTransaction rawTx{ConstructTransaction(options["inputs"], recipient_key_value_pairs, options["locktime"], rbf, coin_control.m_version)};
-            LOCK(pwallet->cs_wallet);
 
             CAmount total_input_value(0);
             bool send_max{options.exists("send_max") ? options["send_max"].get_bool() : false};
@@ -1462,9 +1466,15 @@ RPCHelpMan sendall()
             } else if (options.exists("inputs") && (options.exists("minconf") || options.exists("maxconf"))) {
                 throw JSONRPCError(RPC_INVALID_PARAMETER, "Cannot combine minconf or maxconf with specific inputs.");
             } else if (options.exists("inputs")) {
+                std::vector<COutPoint> selected;
+                for (const auto& input : rawTx.vin) selected.push_back(input.prevout);
+                const auto unavailable = GetUnavailablePQGroupInputs(*pwallet, selected);
                 for (const CTxIn& input : rawTx.vin) {
                     if (pwallet->IsSpent(input.prevout)) {
                         throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("Input not available. UTXO (%s:%d) was already spent.", input.prevout.hash.ToString(), input.prevout.n));
+                    }
+                    if (unavailable.contains(input.prevout)) {
+                        throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("Input not available. MercaWeave UTXO (%s:%d) is spent or missing from the current chain/mempool view.", input.prevout.hash.ToString(), input.prevout.n));
                     }
                     const CWalletTx* tx{pwallet->GetWalletTx(input.prevout.hash)};
                     if (!tx || input.prevout.n >= tx->tx->vout.size() || !pwallet->IsMine(tx->tx->vout[input.prevout.n])) {

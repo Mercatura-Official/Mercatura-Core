@@ -113,6 +113,9 @@ add_executable(test_bitcoin
   result_tests.cpp
   reverselock_tests.cpp
   rpc_tests.cpp
+  rpc_submitblock_tests.cpp
+  rpc_phase3b2_tests.cpp
+  rpc_join_tests.cpp
   sanity_tests.cpp
   scheduler_tests.cpp
   script_assets_tests.cpp

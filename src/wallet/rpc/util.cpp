@@ -7,6 +7,7 @@
 #include <common/url.h>
 #include <rpc/util.h>
 #include <util/any.h>
+#include <util/overflow.h>
 #include <util/translation.h>
 #include <wallet/context.h>
 #include <wallet/wallet.h>
@@ -18,6 +19,23 @@
 namespace wallet {
 static const std::string WALLET_ENDPOINT_BASE = "/wallet/";
 const std::string HELP_REQUIRING_PASSPHRASE{"\nRequires wallet passphrase to be set with walletpassphrase call if wallet is encrypted.\n"};
+
+void EnsureWalletAccountingComplete(const CWallet& wallet)
+{
+    AssertLockHeld(wallet.cs_wallet);
+    // Authentication establishes trusted ownership ranges, not discovery of
+    // their history. Pending remains set across failed/interrupted catch-up.
+    if (wallet.PQGroupAuthenticationPending() || wallet.PQGroupCatchupPending()) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "MercaWeave accounting incomplete: authentication or historical catch-up pending; see getwalletinfo.");
+    }
+}
+
+CAmount CheckedAddReceivedAmount(CAmount total, CAmount value)
+{
+    const auto sum = CheckedAdd(total, value);
+    if (!sum) throw JSONRPCError(RPC_WALLET_ERROR, "Received-payment total overflow: amount exceeds signed 64-bit representation.");
+    return *sum;
+}
 
 bool GetAvoidReuseFlag(const CWallet& wallet, const UniValue& param) {
     bool can_avoid_reuse = wallet.IsWalletFlagSet(WALLET_FLAG_AVOID_REUSE);

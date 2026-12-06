@@ -47,6 +47,12 @@ bool GetWalletNameFromJSONRPCRequest(const JSONRPCRequest& request, std::string&
 std::string EnsureUniqueWalletName(const JSONRPCRequest& request, std::optional<std::string_view> wallet_name);
 
 void EnsureWalletIsUnlocked(const CWallet&);
+//! Reject authoritative accounting while grouped ownership discovery is incomplete.
+//! Keep cs_wallet held through result construction to exclude recovery transitions.
+void EnsureWalletAccountingComplete(const CWallet& wallet) EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet);
+
+/** Historical turnover may exceed MAX_MONEY, but must remain representable. */
+CAmount CheckedAddReceivedAmount(CAmount total, CAmount value);
 WalletContext& EnsureWalletContext(const std::any& context);
 
 bool GetAvoidReuseFlag(const CWallet& wallet, const UniValue& param);
