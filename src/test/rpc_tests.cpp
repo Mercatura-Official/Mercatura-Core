@@ -8,6 +8,10 @@
 #include <interfaces/mining.h>
 #include <interfaces/chain.h>
 #include <node/context.h>
+#include <chain.h>
+#include <consensus/mercatura_controller.h>
+#include <consensus/mercatura_emission.h>
+#include <consensus/mercatura_fixedpoint.h>
 #include <rpc/blockchain.h>
 #include <rpc/client.h>
 #include <rpc/mining.h>
@@ -18,6 +22,7 @@
 #include <univalue.h>
 #include <util/time.h>
 
+#include <algorithm>
 #include <any>
 #include <limits>
 #include <string_view>
@@ -90,6 +95,215 @@ UniValue RPCTestingSetup::CallRPC(std::string args)
 
 
 BOOST_FIXTURE_TEST_SUITE(rpc_tests, RPCTestingSetup)
+
+
+BOOST_AUTO_TEST_CASE(mercatura_emission_info)
+{
+    using namespace Consensus;
+
+    const uint256 hash{};
+    CBlockIndex tip;
+    tip.phashBlock = &hash;
+
+    const auto check_snapshot = [&]() {
+        const auto info{GetMcaEmissionInfo(tip)};
+        BOOST_CHECK_EQUAL(info.size(), 8U);
+        BOOST_CHECK_EQUAL(info["height"].getInt<int>(), tip.nHeight);
+        BOOST_CHECK_EQUAL(info["bestblockhash"].get_str(), hash.GetHex());
+
+        const auto& next{info["next"]};
+        BOOST_CHECK_EQUAL(next["height"].getInt<int>(), tip.nHeight + 1);
+
+        const auto subsidy{GetNextMcaBlockSubsidy(tip)};
+        BOOST_REQUIRE(subsidy.has_value());
+        BOOST_CHECK(next["subsidy"].isNum());
+        BOOST_CHECK_EQUAL(next["subsidy"].getInt<CAmount>(), *subsidy);
+
+        const auto& bootstrap{info["bootstrap"]};
+        BOOST_CHECK_EQUAL(
+            bootstrap["scheduled_cumulative_issuance"].getInt<CAmount>(),
+            GetMercaturaBootstrapCumulativeIssuance(tip.nHeight));
+        BOOST_CHECK_EQUAL(
+            bootstrap["total_scheduled_issuance"].getInt<CAmount>(),
+            MERCATURA_BOOTSTRAP_TOTAL_ISSUANCE);
+        BOOST_CHECK_EQUAL(
+            bootstrap["completed_blocks"].getInt<int>() +
+            bootstrap["remaining_blocks"].getInt<int>(),
+            MERCATURA_BOOTSTRAP_LAST_HEIGHT);
+
+        const auto& params{info["parameters"]};
+        BOOST_CHECK_EQUAL(params["base_units_per_mca"].getInt<CAmount>(), COIN);
+        BOOST_CHECK_EQUAL(params["subsidy_floor"].getInt<CAmount>(),
+                          MERCATURA_PERPETUAL_SUBSIDY_FLOOR);
+        BOOST_CHECK_EQUAL(params["subsidy_ceiling"].getInt<CAmount>(),
+                          MAX_MONEY);
+        BOOST_CHECK_EQUAL(params["fraction_bits"].getInt<int>(),
+                          Q48_FRACTION_BITS);
+        BOOST_CHECK_EQUAL(params["d_plus_q48"].get_str(),
+                          std::to_string(MERCATURA_D_PLUS_Q48));
+        BOOST_CHECK_EQUAL(params["d_minus_q48"].get_str(),
+                          std::to_string(MERCATURA_D_MINUS_Q48));
+
+        return info;
+    };
+
+    // Genesis has no emission state, but block 1 has a command.
+    tip.nHeight = 0;
+    {
+        const auto info{check_snapshot()};
+        BOOST_CHECK_EQUAL(info["phase"].get_str(), "genesis");
+        BOOST_CHECK_EQUAL(info["current"].size(), 1U);
+        BOOST_CHECK(!info["current"]["controller_initialized"].get_bool());
+        BOOST_CHECK(info["current"]["subsidy"].isNull());
+        BOOST_CHECK_EQUAL(info["controller"].size(), 0U);
+        BOOST_CHECK_EQUAL(info["next"]["phase"].get_str(), "bootstrap");
+        BOOST_CHECK_EQUAL(info["next"]["subsidy"].getInt<CAmount>(),
+                          MERCATURA_BOOTSTRAP_EDGE_SUBSIDY);
+    }
+
+    // Bootstrap observations exist before q/r initialization.
+    for (const int height : {
+             1,
+             MERCATURA_BOOTSTRAP_HALF_BLOCKS,
+             MERCATURA_BOOTSTRAP_LAST_HEIGHT - 1,
+             MERCATURA_BOOTSTRAP_LAST_HEIGHT}) {
+        tip.nHeight = height;
+        McaEmissionState state;
+        state.height = height;
+        state.subsidy = GetMercaturaBootstrapSubsidy(height);
+        state.s_q48 = -40 * Q48_ONE;
+        state.l_q48 = 40 * Q48_ONE;
+        tip.m_mca_emission_state = state;
+
+        const auto info{check_snapshot()};
+        const auto& controller{info["controller"]};
+
+        BOOST_CHECK_EQUAL(info["phase"].get_str(), "bootstrap");
+        BOOST_CHECK_EQUAL(info["current"]["subsidy"].getInt<CAmount>(),
+                          state.subsidy);
+        BOOST_CHECK(!info["current"]["controller_initialized"].get_bool());
+        BOOST_CHECK_EQUAL(controller["s_q48"].get_str(),
+                          std::to_string(state.s_q48));
+        BOOST_CHECK_EQUAL(controller["l_q48"].get_str(),
+                          std::to_string(state.l_q48));
+        BOOST_CHECK(controller["q_q48"].isNull());
+        BOOST_CHECK(controller["r_q48"].isNull());
+
+        if (height == MERCATURA_BOOTSTRAP_LAST_HEIGHT) {
+            BOOST_CHECK_EQUAL(info["next"]["phase"].get_str(), "adaptive");
+            BOOST_CHECK(info["next"]["controller_initialized"].get_bool());
+            BOOST_CHECK_EQUAL(info["next"]["subsidy"].getInt<CAmount>(),
+                              MERCATURA_BOOTSTRAP_EDGE_SUBSIDY);
+            BOOST_CHECK_EQUAL(controller["next_q_q48"].get_str(),
+                              std::to_string(MERCATURA_LN_EDGE_SUBSIDY_Q48));
+            BOOST_CHECK_EQUAL(controller["next_r_q48"].get_str(),
+                              std::to_string(MERCATURA_LN_EDGE_SUBSIDY_Q48));
+            BOOST_CHECK_EQUAL(info["bootstrap"]["remaining_blocks"].getInt<int>(), 0);
+        } else {
+            BOOST_CHECK_EQUAL(info["next"]["phase"].get_str(), "bootstrap");
+            BOOST_CHECK(!info["next"]["controller_initialized"].get_bool());
+            BOOST_CHECK(controller["next_q_q48"].isNull());
+            BOOST_CHECK(controller["next_r_q48"].isNull());
+        }
+    }
+
+    // Adaptive states: normal subsidy, floor and safety ceiling.
+    for (const int64_t log_state : {
+             MERCATURA_LN_EDGE_SUBSIDY_Q48,
+             int64_t{0},
+             int64_t{50} * Q48_ONE}) {
+        tip.nHeight = MERCATURA_ADAPTIVE_ACTIVATION_HEIGHT + 1;
+        McaEmissionState state;
+        state.height = tip.nHeight;
+        state.controller_initialized = true;
+        state.q_q48 = log_state;
+        state.r_q48 = log_state;
+
+        const auto amount{ExpQ48ToAmount(log_state)};
+        BOOST_REQUIRE(amount.has_value());
+        state.subsidy = std::max(*amount, MERCATURA_PERPETUAL_SUBSIDY_FLOOR);
+        tip.m_mca_emission_state = state;
+
+        const auto info{check_snapshot()};
+        const auto& controller{info["controller"]};
+
+        BOOST_CHECK_EQUAL(info["phase"].get_str(), "adaptive");
+        BOOST_CHECK(info["current"]["controller_initialized"].get_bool());
+        BOOST_CHECK(info["next"]["controller_initialized"].get_bool());
+        BOOST_CHECK_EQUAL(info["current"]["subsidy"].getInt<CAmount>(),
+                          state.subsidy);
+        BOOST_CHECK_EQUAL(controller["q_q48"].get_str(),
+                          std::to_string(log_state));
+        BOOST_CHECK_EQUAL(controller["r_q48"].get_str(),
+                          std::to_string(log_state));
+        BOOST_CHECK_EQUAL(controller["next_q_q48"].get_str(),
+                          std::to_string(log_state));
+        BOOST_CHECK_EQUAL(controller["next_r_q48"].get_str(),
+                          std::to_string(log_state));
+
+        for (const char* section : {"current", "next"}) {
+            BOOST_CHECK_EQUAL(info[section]["at_floor"].get_bool(),
+                              state.subsidy == MERCATURA_PERPETUAL_SUBSIDY_FLOOR);
+            BOOST_CHECK_EQUAL(info[section]["at_ceiling"].get_bool(),
+                              state.subsidy == MAX_MONEY);
+        }
+
+        BOOST_CHECK_EQUAL(info["bootstrap"]["remaining_blocks"].getInt<int>(), 0);
+        BOOST_CHECK_EQUAL(tip.m_mca_emission_state->q_q48, log_state);
+        BOOST_CHECK_EQUAL(tip.m_mca_emission_state->r_q48, log_state);
+    }
+
+    // Divergent adaptive observations produce branch-local commands.
+    McaEmissionState state;
+    state.height = MERCATURA_ADAPTIVE_ACTIVATION_HEIGHT + 1;
+    state.controller_initialized = true;
+    state.subsidy = MERCATURA_BOOTSTRAP_EDGE_SUBSIDY;
+    state.q_q48 = MERCATURA_LN_EDGE_SUBSIDY_Q48;
+    state.r_q48 = MERCATURA_LN_EDGE_SUBSIDY_Q48;
+    state.s_q48 = Q48_ONE;
+
+    tip.nHeight = state.height;
+    tip.m_mca_emission_state = state;
+    const auto upward{check_snapshot()};
+
+    state.s_q48 = -Q48_ONE;
+    tip.m_mca_emission_state = state;
+    const auto downward{check_snapshot()};
+
+    BOOST_CHECK_NE(upward["controller"]["next_q_q48"].get_str(),
+                   downward["controller"]["next_q_q48"].get_str());
+    BOOST_CHECK_NE(upward["controller"]["next_r_q48"].get_str(),
+                   downward["controller"]["next_r_q48"].get_str());
+
+    // Invalid snapshots must fail instead of reporting fabricated values.
+    tip.nHeight = -1;
+    BOOST_CHECK_THROW(GetMcaEmissionInfo(tip), UniValue);
+
+    tip.nHeight = std::numeric_limits<int>::max();
+    BOOST_CHECK_THROW(GetMcaEmissionInfo(tip), UniValue);
+
+    tip.nHeight = 1;
+    tip.m_mca_emission_state.reset();
+    BOOST_CHECK_THROW(GetMcaEmissionInfo(tip), UniValue);
+
+    state.height = 2;
+    tip.m_mca_emission_state = state;
+    BOOST_CHECK_THROW(GetMcaEmissionInfo(tip), UniValue);
+
+    state.height = 1;
+    state.controller_initialized = true;
+    tip.m_mca_emission_state = state;
+    BOOST_CHECK_THROW(GetMcaEmissionInfo(tip), UniValue);
+
+    state.controller_initialized = false;
+    state.subsidy = 0;
+    tip.m_mca_emission_state = state;
+    BOOST_CHECK_THROW(GetMcaEmissionInfo(tip), UniValue);
+
+    state.subsidy = MAX_MONEY + 1;
+    tip.m_mca_emission_state = state;
+    BOOST_CHECK_THROW(GetMcaEmissionInfo(tip), UniValue);
+}
 
 BOOST_AUTO_TEST_CASE(mercatura_block_template_reward_breakdown)
 {

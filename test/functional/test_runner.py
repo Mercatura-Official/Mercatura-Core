@@ -138,6 +138,7 @@ MERCATURA_SCRIPTS = [
     'feature_pq_discovery.py',
     'feature_pq_discovery.py --public-testnet',
     'mercatura_coinbase_template.py',
+    'mercatura_emission_info.py',
     'mercatura_pq_address_enforcement.py',
     'mercatura_pq_auth_commitments.py',
     'mercatura_pq_batching.py',

@@ -4,6 +4,8 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <consensus/mercatura_controller.h>
+#include <consensus/mercatura_emission.h>
+#include <consensus/mercatura_fixedpoint.h>
 #include <rpc/blockchain.h>
 #include <rpc/blockstats.h>
 
@@ -56,7 +58,9 @@
 #include <validationinterface.h>
 #include <versionbits.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <limits>
 
 #include <condition_variable>
 #include <iterator>
@@ -510,6 +514,210 @@ static RPCHelpMan getdifficulty()
     LOCK(cs_main);
     return GetDifficulty(*CHECK_NONFATAL(chainman.ActiveChain().Tip()));
 },
+    };
+}
+
+
+static const char* McaEmissionPhase(int height)
+{
+    if (height == 0) return "genesis";
+    return height < Consensus::MERCATURA_ADAPTIVE_ACTIVATION_HEIGHT
+        ? "bootstrap" : "adaptive";
+}
+
+UniValue GetMcaEmissionInfo(const CBlockIndex& tip)
+{
+    using namespace Consensus;
+
+    const int height{tip.nHeight};
+    if (height < 0 || height == std::numeric_limits<int>::max()) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR,
+                           "Invalid emission snapshot height");
+    }
+
+    const McaEmissionState* state{nullptr};
+    if (height > 0) {
+        if (!GetMcaBlockSubsidy(tip)) {
+            throw JSONRPCError(RPC_INTERNAL_ERROR,
+                               "Missing or invalid emission state");
+        }
+
+        state = &*tip.m_mca_emission_state;
+
+        if (state->controller_initialized !=
+            (height >= MERCATURA_ADAPTIVE_ACTIVATION_HEIGHT)) {
+            throw JSONRPCError(RPC_INTERNAL_ERROR,
+                               "Inconsistent emission controller state");
+        }
+    }
+
+    const auto next{GetMcaEmissionCommand(state, height + 1)};
+    if (!next || !MoneyRange(next->subsidy) || next->subsidy <= 0) {
+        throw JSONRPCError(RPC_INTERNAL_ERROR,
+                           "Unable to derive next emission command");
+    }
+
+    const auto append_subsidy = [](UniValue& obj, CAmount subsidy) {
+        obj.pushKV("subsidy", subsidy);
+        obj.pushKV("at_floor",
+                   subsidy == MERCATURA_PERPETUAL_SUBSIDY_FLOOR);
+        obj.pushKV("at_ceiling", subsidy == MAX_MONEY);
+    };
+
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("height", height);
+    result.pushKV("bestblockhash", tip.GetBlockHash().GetHex());
+    result.pushKV("phase", McaEmissionPhase(height));
+
+    UniValue current(UniValue::VOBJ);
+    current.pushKV("controller_initialized",
+                   state && state->controller_initialized);
+    if (state) append_subsidy(current, state->subsidy);
+    result.pushKV("current", std::move(current));
+
+    UniValue next_obj(UniValue::VOBJ);
+    next_obj.pushKV("height", height + 1);
+    next_obj.pushKV("phase", McaEmissionPhase(height + 1));
+    next_obj.pushKV("controller_initialized",
+                    next->controller_initialized);
+    append_subsidy(next_obj, next->subsidy);
+    result.pushKV("next", std::move(next_obj));
+
+    UniValue bootstrap(UniValue::VOBJ);
+    const int completed{
+        std::min(height, MERCATURA_BOOTSTRAP_LAST_HEIGHT)};
+
+    bootstrap.pushKV("first_height",
+                     MERCATURA_BOOTSTRAP_FIRST_HEIGHT);
+    bootstrap.pushKV("midpoint_height",
+                     MERCATURA_BOOTSTRAP_HALF_BLOCKS);
+    bootstrap.pushKV("last_height",
+                     MERCATURA_BOOTSTRAP_LAST_HEIGHT);
+    bootstrap.pushKV("completed_blocks", completed);
+    bootstrap.pushKV("remaining_blocks",
+                     MERCATURA_BOOTSTRAP_LAST_HEIGHT - completed);
+    bootstrap.pushKV("scheduled_cumulative_issuance",
+                     GetMercaturaBootstrapCumulativeIssuance(height));
+    bootstrap.pushKV("total_scheduled_issuance",
+                     MERCATURA_BOOTSTRAP_TOTAL_ISSUANCE);
+    result.pushKV("bootstrap", std::move(bootstrap));
+
+    UniValue controller(UniValue::VOBJ);
+
+    if (state) {
+        controller.pushKV("s_q48", std::to_string(state->s_q48));
+        controller.pushKV("l_q48", std::to_string(state->l_q48));
+
+        if (state->controller_initialized) {
+            controller.pushKV("q_q48", std::to_string(state->q_q48));
+            controller.pushKV("r_q48", std::to_string(state->r_q48));
+        }
+    }
+
+    if (next->controller_initialized) {
+        controller.pushKV("next_q_q48", std::to_string(next->q_q48));
+        controller.pushKV("next_r_q48", std::to_string(next->r_q48));
+    }
+
+    result.pushKV("controller", std::move(controller));
+
+    UniValue parameters(UniValue::VOBJ);
+    parameters.pushKV("adaptive_activation_height",
+                      MERCATURA_ADAPTIVE_ACTIVATION_HEIGHT);
+    parameters.pushKV("subsidy_floor",
+                      MERCATURA_PERPETUAL_SUBSIDY_FLOOR);
+    parameters.pushKV("subsidy_ceiling", MAX_MONEY);
+    parameters.pushKV("base_units_per_mca", COIN);
+    parameters.pushKV("short_ema_divisor",
+                      MERCATURA_SHORT_EMA_DIVISOR);
+    parameters.pushKV("long_ema_divisor",
+                      MERCATURA_LONG_EMA_DIVISOR);
+    parameters.pushKV("controller_divisor",
+                      MERCATURA_CONTROLLER_DIVISOR);
+    parameters.pushKV("d_plus_q48",
+                      std::to_string(MERCATURA_D_PLUS_Q48));
+    parameters.pushKV("d_minus_q48",
+                      std::to_string(MERCATURA_D_MINUS_Q48));
+    parameters.pushKV("fraction_bits", Q48_FRACTION_BITS);
+    result.pushKV("parameters", std::move(parameters));
+
+    return result;
+}
+
+static RPCHelpMan getemissioninfo()
+{
+    return RPCHelpMan{
+        "getemissioninfo",
+        "Return the active-chain emission state and the next protocol emission command.\n"
+        "All monetary amounts are integer base units; use lossless integer parsing.\n"
+        "Q16.48 values are signed decimal integer strings scaled by 2^48.\n"
+        "Scheduled issuance is not circulating supply. Subsidies exclude fees and miner underclaims.\n",
+        {},
+        RPCResult{RPCResult::Type::OBJ, "", "", {
+            {RPCResult::Type::NUM, "height", "Active tip height"},
+            {RPCResult::Type::STR_HEX, "bestblockhash", "Active tip hash"},
+            {RPCResult::Type::STR, "phase", "genesis, bootstrap, or adaptive"},
+            {RPCResult::Type::OBJ, "current", "Current block emission", {
+                {RPCResult::Type::BOOL, "controller_initialized", "Adaptive controller initialized"},
+                {RPCResult::Type::NUM, "subsidy", /*optional=*/true, "Protocol subsidy; absent at genesis"},
+                {RPCResult::Type::BOOL, "at_floor", /*optional=*/true, "Subsidy equals the nominal floor; absent at genesis"},
+                {RPCResult::Type::BOOL, "at_ceiling", /*optional=*/true, "Subsidy equals the safety ceiling; absent at genesis"},
+            }},
+            {RPCResult::Type::OBJ, "next", "Command for the child of the active tip", {
+                {RPCResult::Type::NUM, "height", "Candidate height"},
+                {RPCResult::Type::STR, "phase", "bootstrap or adaptive"},
+                {RPCResult::Type::BOOL, "controller_initialized", "Adaptive controller initialized for candidate"},
+                {RPCResult::Type::NUM, "subsidy", "Next protocol subsidy"},
+                {RPCResult::Type::BOOL, "at_floor", "Subsidy equals the nominal floor"},
+                {RPCResult::Type::BOOL, "at_ceiling", "Subsidy equals the safety ceiling"},
+            }},
+            {RPCResult::Type::OBJ, "bootstrap", "Scheduled bootstrap issuance", {
+                {RPCResult::Type::NUM, "first_height", "First bootstrap height"},
+                {RPCResult::Type::NUM, "midpoint_height", "Bootstrap midpoint height"},
+                {RPCResult::Type::NUM, "last_height", "Final bootstrap height"},
+                {RPCResult::Type::NUM, "completed_blocks", "Completed bootstrap blocks"},
+                {RPCResult::Type::NUM, "remaining_blocks", "Remaining bootstrap blocks"},
+                {RPCResult::Type::NUM, "scheduled_cumulative_issuance", "Scheduled bootstrap issuance through tip"},
+                {RPCResult::Type::NUM, "total_scheduled_issuance", "Total scheduled bootstrap issuance"},
+            }},
+            {RPCResult::Type::OBJ, "controller", "Exact fixed-point state; unavailable values omitted", {
+                {RPCResult::Type::STR, "s_q48", /*optional=*/true, "Short log work-yield EMA including tip observation"},
+                {RPCResult::Type::STR, "l_q48", /*optional=*/true, "Long log work-yield EMA including tip observation"},
+                {RPCResult::Type::STR, "q_q48", /*optional=*/true, "Desired log subsidy state used for tip"},
+                {RPCResult::Type::STR, "r_q48", /*optional=*/true, "Rate-limited log subsidy state used for tip"},
+                {RPCResult::Type::STR, "next_q_q48", /*optional=*/true, "Desired log subsidy state for candidate"},
+                {RPCResult::Type::STR, "next_r_q48", /*optional=*/true, "Rate-limited log subsidy state for candidate"},
+            }},
+            {RPCResult::Type::OBJ, "parameters", "Consensus emission parameters", {
+                {RPCResult::Type::NUM, "adaptive_activation_height", "First adaptive height"},
+                {RPCResult::Type::NUM, "subsidy_floor", "Perpetual adaptive subsidy floor"},
+                {RPCResult::Type::NUM, "subsidy_ceiling", "Single-subsidy arithmetic safety ceiling, not a supply cap"},
+                {RPCResult::Type::NUM, "base_units_per_mca", "Base units per MCA"},
+                {RPCResult::Type::NUM, "short_ema_divisor", "Short EMA divisor (numerator factor 2)"},
+                {RPCResult::Type::NUM, "long_ema_divisor", "Long EMA divisor (numerator factor 2)"},
+                {RPCResult::Type::NUM, "controller_divisor", "Desired-state adjustment divisor"},
+                {RPCResult::Type::STR, "d_plus_q48", "Maximum upward log-state change per block"},
+                {RPCResult::Type::STR, "d_minus_q48", "Maximum downward log-state change per block"},
+                {RPCResult::Type::NUM, "fraction_bits", "Fixed-point fractional bits"},
+            }},
+        }},
+        RPCExamples{
+            HelpExampleCli("getemissioninfo", "")
+            + HelpExampleRpc("getemissioninfo", "")
+        },
+        [&](const RPCHelpMan& self, const JSONRPCRequest& request) -> UniValue
+        {
+            ChainstateManager& chainman = EnsureAnyChainman(request.context);
+            LOCK(cs_main);
+
+            const CBlockIndex* tip{chainman.ActiveChain().Tip()};
+            if (!tip) {
+                throw JSONRPCError(RPC_INTERNAL_ERROR,
+                                   "Active chain tip unavailable");
+            }
+
+            return GetMcaEmissionInfo(*tip);
+        },
     };
 }
 
@@ -3519,6 +3727,7 @@ void RegisterBlockchainRPCCommands(CRPCTable& t)
         {"blockchain", &getblockheader},
         {"blockchain", &getchaintips},
         {"blockchain", &getdifficulty},
+        {"blockchain", &getemissioninfo},
         {"blockchain", &getdeploymentinfo},
         {"blockchain", &gettxout},
         {"blockchain", &gettxoutsetinfo},
