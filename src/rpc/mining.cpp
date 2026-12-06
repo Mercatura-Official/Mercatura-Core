@@ -542,6 +542,8 @@ static RPCHelpMan getmininginfo()
                     RPCResult::Type::OBJ, "", "",
                     {
                         {RPCResult::Type::NUM, "blocks", "The current block"},
+                        {RPCResult::Type::STR, "pow_algorithm", "Proof-of-work algorithm of the current block"},
+                        {RPCResult::Type::NUM, "pow_version", "MercaHash version of the current block"},
                         {RPCResult::Type::NUM, "currentblockweight", /*optional=*/true, "The block weight (including reserved weight for block header, txs count and coinbase tx) of the last assembled block (only present if a block was ever assembled)"},
                         {RPCResult::Type::NUM, "currentblocktx", /*optional=*/true, "The number of block transactions (excluding coinbase) of the last assembled block (only present if a block was ever assembled)"},
                         {RPCResult::Type::STR_HEX, "bits", "The current nBits, compact representation of the block difficulty target"},
@@ -555,6 +557,8 @@ static RPCHelpMan getmininginfo()
                         {RPCResult::Type::OBJ, "next", "The next block",
                         {
                             {RPCResult::Type::NUM, "height", "The next height"},
+                            {RPCResult::Type::STR, "pow_algorithm", "Proof-of-work algorithm required for the next block"},
+                            {RPCResult::Type::NUM, "pow_version", "MercaHash version required for the next block"},
                             {RPCResult::Type::STR_HEX, "bits", "The next target nBits"},
                             {RPCResult::Type::NUM, "difficulty", "The next difficulty"},
                             {RPCResult::Type::STR_HEX, "target", "The next target"}
@@ -583,6 +587,8 @@ static RPCHelpMan getmininginfo()
 
     UniValue obj(UniValue::VOBJ);
     obj.pushKV("blocks",           active_chain.Height());
+    obj.pushKV("pow_algorithm", "mercahash");
+    obj.pushKV("pow_version", static_cast<int>(GetPoWVersion(chainman.GetConsensus(), tip.nHeight)));
     if (BlockAssembler::m_last_block_weight) obj.pushKV("currentblockweight", *BlockAssembler::m_last_block_weight);
     if (BlockAssembler::m_last_block_num_txs) obj.pushKV("currentblocktx", *BlockAssembler::m_last_block_num_txs);
     obj.pushKV("bits", strprintf("%08x", tip.nBits));
@@ -600,6 +606,8 @@ static RPCHelpMan getmininginfo()
     NextEmptyBlockIndex(tip, chainman.GetConsensus(), next_index);
 
     next.pushKV("height", next_index.nHeight);
+    next.pushKV("pow_algorithm", "mercahash");
+    next.pushKV("pow_version", static_cast<int>(GetPoWVersion(chainman.GetConsensus(), next_index.nHeight)));
     next.pushKV("bits", strprintf("%08x", next_index.nBits));
     next.pushKV("difficulty", GetDifficulty(next_index));
     next.pushKV("target", GetTarget(next_index, chainman.GetConsensus().powLimit).GetHex());
@@ -819,6 +827,8 @@ static RPCHelpMan getblocktemplate()
                 {RPCResult::Type::NUM_TIME, "curtime", "current timestamp in " + UNIX_EPOCH_TIME + ". Adjusted for the proposed BIP94 timewarp rule."},
                 {RPCResult::Type::STR, "bits", "compressed target of next block"},
                 {RPCResult::Type::NUM, "height", "The height of the next block"},
+                {RPCResult::Type::STR, "pow_algorithm", "Proof-of-work algorithm required for this block template"},
+                {RPCResult::Type::NUM, "pow_version", "MercaHash version required for this block template"},
                 {RPCResult::Type::STR_HEX, "signet_challenge", /*optional=*/true, "Only on signet"},
                 {RPCResult::Type::STR_HEX, "default_witness_commitment", /*optional=*/true, "a valid witness commitment for the unmodified block template"},
             }},
@@ -1161,6 +1171,8 @@ static RPCHelpMan getblocktemplate()
     result.pushKV("curtime", block.GetBlockTime());
     result.pushKV("bits", strprintf("%08x", block.nBits));
     result.pushKV("height", pindexPrev->nHeight + 1);
+    result.pushKV("pow_algorithm", "mercahash");
+    result.pushKV("pow_version", static_cast<int>(GetPoWVersion(consensusParams, int64_t{pindexPrev->nHeight} + 1)));
 
     if (consensusParams.signet_blocks) {
         result.pushKV("signet_challenge", HexStr(consensusParams.signet_challenge));

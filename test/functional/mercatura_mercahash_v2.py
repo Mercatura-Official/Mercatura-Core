@@ -38,8 +38,32 @@ class MercaHashV2Test(BitcoinTestFramework):
         block.nNonce = node.solvemercaturablock(block.serialize().hex())["nonce"]
         return block
 
+    def assert_pow_reporting(self, node, current, next_version):
+        info = node.getmininginfo()
+        height = node.getblockcount()
+        assert_equal(info["blocks"], height)
+        assert_equal(info["next"]["height"], height + 1)
+
+        template = node.getblocktemplate({"rules": ["segwit"]})
+        assert_equal(template["height"], height + 1)
+        assert_equal(template["previousblockhash"], node.getbestblockhash())
+
+        for result, expected in (
+            (info, current),
+            (info["next"], next_version),
+            (template, next_version),
+        ):
+            assert_equal(result["pow_algorithm"], "mercahash")
+            assert_equal(type(result["pow_version"]), int)
+            assert_equal(result["pow_version"], expected)
+
     def run_test(self):
         node, v1_node, v2_node, sync_node, hard_node = self.nodes
+        self.log.info("Verify PoW RPC reporting at genesis")
+        self.assert_pow_reporting(node, 1, 1)
+        self.assert_pow_reporting(v1_node, 1, 1)
+        self.assert_pow_reporting(v2_node, 2, 2)
+        self.assert_pow_reporting(hard_node, 2, 2)
         self.log.info("V2-from-genesis regtest has a distinct genesis and no V1 mining period")
         v2_genesis_hash = v2_node.getblockhash(0)
         assert_equal(v2_genesis_hash, "f7086cc3933445280f0e03607dc8b1199a010111f161f11a0c86e0a6f76a9ffe")
@@ -65,7 +89,14 @@ class MercaHashV2Test(BitcoinTestFramework):
         v2_node.assert_start_raises_init_error(extra_args=[], expected_msg="Incorrect or no genesis block found", match=ErrorMatch.PARTIAL_REGEX)
         self.start_node(2, extra_args=["-mercahashv2height=0"])
         # Generate at H-1, H and H+1 through the normal RPC mining path.
-        hashes = self.generatetodescriptor(node, 21, "raw(51)", sync_fun=self.no_op)
+        hashes = self.generatetodescriptor(node, 18, "raw(51)", sync_fun=self.no_op)
+        self.assert_pow_reporting(node, 1, 1)
+
+        self.log.info("Verify PoW RPC reporting across V2 activation")
+        for current, next_version in ((1, 2), (2, 2), (2, 2)):
+            hashes.extend(self.generatetodescriptor(
+                node, 1, "raw(51)", sync_fun=self.no_op))
+            self.assert_pow_reporting(node, current, next_version)
         for height, block_hash in enumerate(hashes, 1):
             header = node.getblockheader(block_hash)
             assert_equal(header["height"], height)
@@ -147,8 +178,10 @@ class MercaHashV2Test(BitcoinTestFramework):
         node.invalidateblock(fork[0].hash_hex)
         node.invalidateblock(hashes[18])
         assert_equal(node.getblockcount(), 18)
+        self.assert_pow_reporting(node, 1, 1)
         node.reconsiderblock(fork[0].hash_hex)
         assert_equal(node.getbestblockhash(), fork_tip)
+        self.assert_pow_reporting(node, 2, 2)
         node.reconsiderblock(hashes[18])
         assert_equal(node.getbestblockhash(), fork_tip)
         assert node.verifychain(4, 0)
@@ -156,6 +189,7 @@ class MercaHashV2Test(BitcoinTestFramework):
         chainwork = node.getblockheader(fork_tip)["chainwork"]
         for extra in ([], ["-reindex"]):
             self.restart_node(0, extra_args=self.activation_args + extra)
+            self.assert_pow_reporting(node, 2, 2)
             assert_equal(node.getbestblockhash(), fork_tip)
             assert_equal(node.getblockheader(fork_tip)["chainwork"], chainwork)
             assert_equal(node.gettxoutsetinfo()["total_amount"], utxos["total_amount"])
@@ -169,6 +203,7 @@ class MercaHashV2Test(BitcoinTestFramework):
         self.log.info("Synchronize an independent height-20 node across activation")
         self.connect_nodes(0, 3)
         self.sync_blocks([node, sync_node])
+        self.assert_pow_reporting(sync_node, 2, 2)
         assert_equal(sync_node.getbestblockhash(), fork_tip)
         assert sync_node.verifychain(4, 0)
         self.restart_node(3, extra_args=self.activation_args)
