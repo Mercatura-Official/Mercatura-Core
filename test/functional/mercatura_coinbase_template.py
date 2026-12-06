@@ -48,6 +48,18 @@ class MercaturaCoinbaseTemplateTest(BitcoinTestFramework):
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
 
+    def assert_reward_breakdown(self, template, expected_fees):
+        for field in ("coinbasevalue", "subsidy", "totalfee", "unclaimablefee"):
+            assert_equal(type(template[field]), int)
+
+        assert template["subsidy"] > 0
+        assert_equal(template["totalfee"], expected_fees)
+        assert_equal(template["totalfee"],
+                     sum(entry["fee"] for entry in template["transactions"]))
+        assert_equal(template["unclaimablefee"], 0)
+        assert_equal(template["coinbasevalue"],
+                     template["subsidy"] + expected_fees)
+
     def make_template_block(self, template, scripts):
         reward = template["coinbasevalue"]
         assert isinstance(reward, int)
@@ -106,6 +118,9 @@ class MercaturaCoinbaseTemplateTest(BitcoinTestFramework):
                      [entry["txid"] for entry in template["transactions"]])
         assert_equal(sum(to_base_units(output["value"]) for output in accepted["tx"][0]["vout"]),
                      template["coinbasevalue"])
+        stats = node.getblockstats(block.hash_hex, ["subsidy", "totalfee"])
+        assert_equal(stats["subsidy"], template["subsidy"])
+        assert_equal(stats["totalfee"], template["totalfee"])
         node.syncwithvalidationinterfacequeue()
 
     def assert_allocations(self, wallets, addresses, block, allocations, *, confirmations, mature):
@@ -166,6 +181,7 @@ class MercaturaCoinbaseTemplateTest(BitcoinTestFramework):
         template = node.getblocktemplate(NORMAL_GBT_REQUEST_PARAMS)
         assert_equal(template["height"], 1)
         assert_equal(template["transactions"], [])
+        self.assert_reward_breakdown(template, 0)
         block, allocations = self.make_template_block(template, scripts)
 
         self.log.info("Rejecting a multi-output coinbase overclaim of exactly 0.01 MCA")
@@ -203,6 +219,7 @@ class MercaturaCoinbaseTemplateTest(BitcoinTestFramework):
         assert all(address.startswith("mcrt1z") for address in receive_addresses)
         no_fee_template = node.getblocktemplate(NORMAL_GBT_REQUEST_PARAMS)
         assert_equal(no_fee_template["transactions"], [])
+        self.assert_reward_breakdown(no_fee_template, 0)
         spend_txids = []
         self.log.info("Independently signing and broadcasting each matured PQ coinbase output")
         for index, (wallet, amount, destination) in enumerate(zip(wallets, allocations, receive_addresses)):
@@ -248,6 +265,8 @@ class MercaturaCoinbaseTemplateTest(BitcoinTestFramework):
         assert_equal({entry["txid"] for entry in fee_template["transactions"]}, set(spend_txids))
         fees = sum(entry["fee"] for entry in fee_template["transactions"])
         assert_equal(fees, 3 * SPEND_FEE)
+        self.assert_reward_breakdown(fee_template, 3 * SPEND_FEE)
+        assert_equal(fee_template["subsidy"], no_fee_template["subsidy"])
         assert_equal(fee_template["coinbasevalue"], no_fee_template["coinbasevalue"] + fees)
 
         self.log.info("Splitting the full subsidy plus three known PQ transaction fees")

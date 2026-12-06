@@ -12,6 +12,7 @@
 #include <consensus/amount.h>
 #include <consensus/consensus.h>
 #include <consensus/merkle.h>
+#include <consensus/mercatura_controller.h>
 #include <consensus/params.h>
 #include <consensus/validation.h>
 #include <core_io.h>
@@ -743,6 +744,34 @@ static std::string gbt_rule_value(const std::string& name, bool gbt_optional_rul
     return s;
 }
 
+void AppendBlockTemplateReward(
+    UniValue& result,
+    CAmount subsidy,
+    const std::vector<CAmount>& tx_fees,
+    CAmount coinbase_value)
+{
+    CAmount total_fees{0};
+    for (const CAmount fee : tx_fees) {
+        CHECK_NONFATAL(MoneyRange(fee));
+        CHECK_NONFATAL(fee <= MAX_MONEY - total_fees);
+        total_fees += fee;
+    }
+
+    // The monetary safety ceiling may leave some included fees unclaimable.
+    // Subtract before comparing to avoid adding subsidy and fees.
+    CHECK_NONFATAL(MoneyRange(subsidy) && subsidy > 0);
+    CHECK_NONFATAL(MoneyRange(coinbase_value));
+    CHECK_NONFATAL(coinbase_value >= subsidy);
+    const CAmount claimable_fees{coinbase_value - subsidy};
+    CHECK_NONFATAL(claimable_fees ==
+                   std::min(total_fees, MAX_MONEY - subsidy));
+
+    result.pushKV("coinbasevalue", coinbase_value);
+    result.pushKV("subsidy", subsidy);
+    result.pushKV("totalfee", total_fees);
+    result.pushKV("unclaimablefee", total_fees - claimable_fees);
+}
+
 static RPCHelpMan getblocktemplate()
 {
     return RPCHelpMan{
@@ -812,7 +841,10 @@ static RPCHelpMan getblocktemplate()
                 {
                     {RPCResult::Type::STR_HEX, "key", "values must be in the coinbase (keys may be ignored)"},
                 }},
-                {RPCResult::Type::NUM, "coinbasevalue", "maximum allowable input to coinbase transaction, including the generation award and transaction fees (in Mercatura base units)"},
+                {RPCResult::Type::NUM, "coinbasevalue", "maximum claimable coinbase reward, including subsidy and claimable transaction fees, subject to the monetary safety ceiling (in Mercatura base units)"},
+                {RPCResult::Type::NUM, "subsidy", "protocol-commanded subsidy for the candidate block (in Mercatura base units)"},
+                {RPCResult::Type::NUM, "totalfee", "total actual fees of the non-coinbase transactions included in this template (in Mercatura base units)"},
+                {RPCResult::Type::NUM, "unclaimablefee", "included transaction fees that cannot be claimed because of the monetary safety ceiling (in Mercatura base units)"},
                 {RPCResult::Type::STR, "longpollid", "an id to include with a request to longpoll on an update to this template"},
                 {RPCResult::Type::STR, "target", "The hash target"},
                 {RPCResult::Type::NUM_TIME, "mintime", "The minimum timestamp appropriate for the next block time, expressed in " + UNIX_EPOCH_TIME + ". Adjusted for the proposed BIP94 timewarp rule."},
@@ -1126,7 +1158,11 @@ static RPCHelpMan getblocktemplate()
     result.pushKV("previousblockhash", block.hashPrevBlock.GetHex());
     result.pushKV("transactions", std::move(transactions));
     result.pushKV("coinbaseaux", std::move(aux));
-    result.pushKV("coinbasevalue", block.vtx[0]->vout[0].nValue);
+    // Use the same branch-local subsidy command as the block assembler.
+    const auto subsidy{Consensus::GetNextMcaBlockSubsidy(*pindexPrev)};
+    CHECK_NONFATAL(subsidy.has_value());
+    AppendBlockTemplateReward(
+        result, *subsidy, tx_fees, block.vtx[0]->vout[0].nValue);
     result.pushKV("longpollid", tip.GetHex() + ToString(nTransactionsUpdatedLast));
     result.pushKV("target", hashTarget.GetHex());
     result.pushKV("mintime", GetMinimumTime(pindexPrev, consensusParams.BIP94TimewarpInterval()));

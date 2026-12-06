@@ -5,6 +5,20 @@
 #ifndef BITCOIN_RPC_MINING_H
 #define BITCOIN_RPC_MINING_H
 
+#include <consensus/amount.h>
+
+#include <cstdint>
+#include <vector>
+
+class UniValue;
+
+// Append validated candidate-block reward accounting in base units.
+void AppendBlockTemplateReward(
+    UniValue& result,
+    CAmount subsidy,
+    const std::vector<CAmount>& tx_fees,
+    CAmount coinbase_value);
+
 /** Default max iterations to try in RPC generatetodescriptor, generatetoaddress, and generateblock. */
 static const uint64_t DEFAULT_MAX_TRIES{1000000};
 

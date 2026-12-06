@@ -10,6 +10,7 @@
 #include <node/context.h>
 #include <rpc/blockchain.h>
 #include <rpc/client.h>
+#include <rpc/mining.h>
 #include <rpc/server.h>
 #include <rpc/util.h>
 #include <test/util/common.h>
@@ -18,6 +19,7 @@
 #include <util/time.h>
 
 #include <any>
+#include <limits>
 #include <string_view>
 
 #include <boost/test/unit_test.hpp>
@@ -88,6 +90,79 @@ UniValue RPCTestingSetup::CallRPC(std::string args)
 
 
 BOOST_FIXTURE_TEST_SUITE(rpc_tests, RPCTestingSetup)
+
+BOOST_AUTO_TEST_CASE(mercatura_block_template_reward_breakdown)
+{
+    const auto check = [](CAmount subsidy,
+                          const std::vector<CAmount>& fees,
+                          CAmount coinbase,
+                          CAmount total,
+                          CAmount unclaimable) {
+        UniValue result(UniValue::VOBJ);
+        AppendBlockTemplateReward(result, subsidy, fees, coinbase);
+
+        BOOST_CHECK_EQUAL(result.size(), 4U);
+        for (const char* field : {
+                 "coinbasevalue", "subsidy",
+                 "totalfee", "unclaimablefee"}) {
+            BOOST_CHECK(result[field].isNum());
+        }
+
+        BOOST_CHECK_EQUAL(
+            result["coinbasevalue"].getInt<CAmount>(), coinbase);
+        BOOST_CHECK_EQUAL(
+            result["subsidy"].getInt<CAmount>(), subsidy);
+        BOOST_CHECK_EQUAL(
+            result["totalfee"].getInt<CAmount>(), total);
+        BOOST_CHECK_EQUAL(
+            result["unclaimablefee"].getInt<CAmount>(), unclaimable);
+    };
+
+    check(1000, {}, 1000, 0, 0);
+    check(1000, {0}, 1000, 0, 0);
+    check(1000, {20, 20, 20}, 1060, 60, 0);
+
+    // Exact ceiling, partial fee loss, and complete fee loss.
+    check(MAX_MONEY - 60, {20, 40}, MAX_MONEY, 60, 0);
+    check(MAX_MONEY - 20, {20, 40}, MAX_MONEY, 60, 40);
+    check(MAX_MONEY, {}, MAX_MONEY, 0, 0);
+    check(MAX_MONEY, {60}, MAX_MONEY, 60, 60);
+    check(MAX_MONEY, {MAX_MONEY}, MAX_MONEY, MAX_MONEY, MAX_MONEY);
+    check(1, {MAX_MONEY - 1, 1}, MAX_MONEY, MAX_MONEY, 1);
+
+    test_only_CheckFailuresAreExceptionsNotAborts mock_checks{};
+
+    const auto reject = [](CAmount subsidy,
+                           const std::vector<CAmount>& fees,
+                           CAmount coinbase) {
+        UniValue result(UniValue::VOBJ);
+        BOOST_CHECK_THROW(
+            AppendBlockTemplateReward(result, subsidy, fees, coinbase),
+            NonFatalCheckError);
+        BOOST_CHECK_EQUAL(result.size(), 0U);
+    };
+
+    // Invalid subsidy values.
+    reject(-1, {}, 0);
+    reject(0, {}, 0);
+    reject(MAX_MONEY + 1, {}, MAX_MONEY);
+
+    // Invalid individual and accumulated fees.
+    reject(1000, {-1}, 1000);
+    reject(1000, {MAX_MONEY + 1}, MAX_MONEY);
+    reject(1000, {MAX_MONEY, 1}, MAX_MONEY);
+    reject(1000, {MAX_MONEY, MAX_MONEY}, MAX_MONEY);
+    reject(1000, {std::numeric_limits<CAmount>::max()}, MAX_MONEY);
+    reject(1000, {std::numeric_limits<CAmount>::min()}, 1000);
+
+    // Invalid or inconsistent coinbase values.
+    reject(1000, {}, -1);
+    reject(1000, {}, MAX_MONEY + 1);
+    reject(1000, {}, 999);
+    reject(1000, {60}, 1061);
+    reject(1000, {60}, 1059);
+    reject(MAX_MONEY - 20, {60}, MAX_MONEY - 1);
+}
 
 BOOST_AUTO_TEST_CASE(mercaweave_cli_account_conversion)
 {
