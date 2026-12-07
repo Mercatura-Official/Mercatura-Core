@@ -76,6 +76,202 @@ PQGroupRecord DeriveRecord(std::span<const unsigned char> seed, B32 genesis,
     return {account,purpose,group,address,key.pk,Derive(master,genesis,account,purpose,group,address)};
 }
 }
+
+std::optional<std::vector<unsigned char>>
+CWallet::ExportMercaWeaveRecords() const
+{
+    LOCK(cs_wallet);
+
+    if (m_group_execution ||
+        IsLocked() ||
+        IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) ||
+        IsWalletFlagSet(WALLET_FLAG_EXTERNAL_SIGNER) ||
+        !m_mercatura_pq_state ||
+        !m_mercatura_pq_state->IsSupported() ||
+        m_mercatura_pq_master_seed.size() != 32 ||
+        !m_pq_group_records ||
+        !m_pq_group_verified) {
+        return std::nullopt;
+    }
+
+    const auto& records = *m_pq_group_records;
+
+    if (records.genesis != Network() ||
+        !records.StructurallyValid() ||
+        !TimingResistantEqual(
+            records.Authenticate(m_mercatura_pq_master_seed),
+            records.mac) ||
+        !VerifyPQGroupMonitoring(records)) {
+        return std::nullopt;
+    }
+
+    return pqportable::EncodeGroupRecords(records);
+}
+
+util::Result<void> CWallet::ImportMercaWeaveRecords(
+    std::span<const unsigned char> record)
+{
+    LOCK(cs_wallet);
+
+    WalletRescanReserver reservation(*this);
+
+    if (!reservation.reserve()) {
+        return util::Error{
+            Untranslated("Cannot import MercaWeave records during a rescan.")};
+    }
+
+    if (m_group_execution ||
+        IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) ||
+        IsWalletFlagSet(WALLET_FLAG_EXTERNAL_SIGNER) ||
+        !m_mercatura_pq_state ||
+        !m_mercatura_pq_state->IsSupported()) {
+        return util::Error{
+            Untranslated("An initialized native PQ wallet is required.")};
+    }
+
+    if (IsLocked() || m_mercatura_pq_master_seed.size() != 32) {
+        return util::Error{
+            Untranslated("Unlock the wallet before importing MercaWeave records.")};
+    }
+
+    auto decoded = pqportable::DecodeGroupRecords(record, Network());
+
+    if (!decoded) {
+        return util::Error{
+            Untranslated("Invalid or wrong-network MercaWeave recovery file.")};
+    }
+
+    const auto& seed = m_mercatura_pq_master_seed;
+
+    if (!TimingResistantEqual(
+            decoded->Authenticate(seed), decoded->mac)) {
+        return util::Error{
+            Untranslated("MercaWeave authentication failed: incorrect master seed or damaged records.")};
+    }
+
+    if (m_pq_group_records) {
+        const auto& existing = *m_pq_group_records;
+
+        if (!m_pq_group_verified ||
+            !VerifyPQGroupMonitoring(existing) ||
+            !TimingResistantEqual(
+                existing.Authenticate(seed), existing.mac)) {
+            return util::Error{
+                Untranslated("Existing MercaWeave ownership is not authenticated.")};
+        }
+
+        if (decoded->issued.size() < existing.issued.size() ||
+            !std::equal(existing.issued.begin(), existing.issued.end(),
+                        decoded->issued.begin())) {
+            return util::Error{
+                Untranslated("MercaWeave recovery would reduce or conflict with existing issued records.")};
+        }
+    }
+
+    // Never establish ownership from a MAC alone. Regenerate every
+    // supplied public key and nonce from the authoritative native seed.
+    PQGroupAuthentication staged;
+
+    try {
+        for (size_t i = 0; i < decoded->issued.size(); ++i) {
+            const auto& issued = decoded->issued[i];
+
+            if (DeriveRecord(
+                    seed, decoded->genesis, issued.account,
+                    issued.purpose, issued.group, issued.address) != issued ||
+                !staged.index.emplace(
+                    issued.Script(decoded->genesis), i).second) {
+                return util::Error{
+                    Untranslated("MercaWeave deterministic record verification failed.")};
+            }
+        }
+    } catch (const mercaweave::Failure&) {
+        return util::Error{
+            Untranslated("MercaWeave deterministic derivation failed.")};
+    }
+
+    // An identical authenticated range is an idempotent no-op.
+    if (m_pq_group_records &&
+        decoded->issued.size() == m_pq_group_records->issued.size()) {
+        return {};
+    }
+
+    auto monitoring = PreparePQGroupMonitoring(*decoded, seed);
+
+    if (!monitoring) {
+        return util::Error{
+            Untranslated("Could not prepare authenticated MercaWeave monitoring.")};
+    }
+
+    // Prepare newly recognized outputs before the durable commit.
+    for (const auto& [txid, wtx] : mapWallet) {
+        for (uint32_t i = 0; i < wtx.tx->vout.size(); ++i) {
+            const COutPoint outpoint{wtx.GetHash(), i};
+            const auto& output = wtx.tx->vout[i];
+
+            if (!m_txos.contains(outpoint) &&
+                staged.index.contains(output.scriptPubKey)) {
+                staged.txos.emplace(outpoint, WalletTXO{wtx, output});
+            }
+        }
+    }
+
+    m_txos.reserve(m_txos.size() + staged.txos.size());
+
+    const uint64_t flags =
+        GetWalletFlags() |
+        WALLET_FLAG_MERCAWEAVE |
+        WALLET_FLAG_PQ_RECOVERY_PENDING;
+
+    WalletBatch batch{GetDatabase()};
+
+    if (!batch.TxnBegin()) {
+        return util::Error{
+            Untranslated("Could not begin MercaWeave recovery import.")};
+    }
+
+    const auto abort = [&]() -> util::Result<void> {
+        batch.TxnAbort();
+        return util::Error{
+            Untranslated("Could not persist MercaWeave recovery records.")};
+    };
+
+    // Use the existing grouped database schema and monitoring
+    // certificate format. No separate private-key store is created.
+    if (!batch.WritePQGroupRecords(*decoded) ||
+        !batch.WritePQGroupMonitoring(monitoring->certificate) ||
+        !batch.WritePQGroupCatchup(CBlockLocator{}) ||
+        (monitoring->reserve_anchor &&
+            (!batch.WriteMercaturaPQKeyLocator(
+                monitoring->locators.begin()->first,
+                monitoring->locators.begin()->second) ||
+             !batch.WriteMercaturaPQState(monitoring->state))) ||
+        !batch.WriteWalletFlags(flags) ||
+        !batch.TxnCommit()) {
+        return abort();
+    }
+
+    // Publish only after all durable metadata has committed.
+    PublishPQGroupMonitoring(*monitoring);
+
+    m_pq_group_records = std::move(*decoded);
+    m_pq_group_index.swap(staged.index);
+    m_txos.merge(staged.txos);
+
+    m_wallet_flags = flags;
+    m_pq_group_verified = true;
+    m_pq_group_unlock_failed = false;
+    m_pq_group_catchup_locator = CBlockLocator{};
+    m_pq_group_catchup_pending = true;
+    m_pq_group_catchup_error.clear();
+
+    MaybeUpdateBirthTime(0);
+    MarkDirty();
+    NotifyOwnershipChanged();
+
+    return {};
+}
+
 bool CWallet::LoadPQGroupMonitoring(const PQGroupMonitoring& monitoring)
 {
     AssertLockHeld(cs_wallet);
@@ -344,6 +540,8 @@ bool CWallet::LoadPQGroupRecords(const PQGroupRecords& records, bool defer_authe
 std::optional<PQGroupRecord> CWallet::IssuePQGroupAddress(uint32_t account, uint8_t purpose)
 {
     LOCK(cs_wallet);
+
+    if (PQRecoveryPending() && IsScanning()) return {};
     const auto execution = PQGroupExecution();
     if (!execution || execution->Genesis() != Network() || purpose > 2 ||
         IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) || m_mercatura_pq_master_seed.size() != 32) return {};

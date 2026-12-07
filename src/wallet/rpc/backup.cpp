@@ -894,6 +894,144 @@ RPCHelpMan importpqprivkey()
     };
 }
 
+
+RPCHelpMan exportmercaweave()
+{
+    return RPCHelpMan{
+        "exportmercaweave",
+        "\nExport authenticated MercaWeave issued-address recovery records.\n"
+        "Requires the wallet to be unlocked.\n"
+        "The file contains privacy-sensitive public ownership metadata, "
+        "but no private keys or master seed.\n"
+        "Keep a matching exportpqseed backup and update the grouped "
+        "backup after issuing new addresses and before sharing them.\n"
+        "Existing files are never overwritten.\n",
+        {
+            {"filename", RPCArg::Type::STR, RPCArg::Optional::NO,
+                "Destination protected file path on the RPC server"},
+        },
+        RPCResult{
+            RPCResult::Type::OBJ, "", "",
+            {
+                {RPCResult::Type::BOOL, "exported",
+                    "Whether the export succeeded"},
+            }
+        },
+        RPCExamples{
+            HelpExampleCli("exportmercaweave",
+                "\"/secure/backup.pqgroup\"")
+        },
+        [&](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue
+        {
+            const auto pwallet = GetWalletForJSONRPCRequest(request);
+            if (!pwallet) return UniValue::VNULL;
+
+            const auto filename = request.params[0].get_str();
+
+            if (filename.find('\0') != std::string::npos) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER,
+                    "Portable recovery filename contains a NUL character.");
+            }
+
+            const auto record = [&]() {
+                LOCK(pwallet->cs_wallet);
+                EnsureWalletIsUnlocked(*pwallet);
+                return pwallet->ExportMercaWeaveRecords();
+            }();
+
+            if (!record) {
+                throw JSONRPCError(RPC_WALLET_ERROR,
+                    "Authenticated MercaWeave recovery export is unavailable.");
+            }
+
+            const auto result = pqportable::WriteProtectedFile(
+                fs::PathFromString(filename), *record);
+
+            if (!result) {
+                throw JSONRPCError(RPC_WALLET_ERROR,
+                    util::ErrorString(result).original);
+            }
+
+            UniValue response(UniValue::VOBJ);
+            response.pushKV("exported", true);
+            return response;
+        },
+    };
+}
+
+RPCHelpMan importmercaweave()
+{
+    return RPCHelpMan{
+        "importmercaweave",
+        "\nRestore or extend authenticated MercaWeave issued-address records.\n"
+        "Requires an initialized native PQ wallet with the matching "
+        "master seed. Encrypted wallets must be unlocked.\n"
+        "Identical records are accepted without changing the wallet. "
+        "Shorter or conflicting ranges are rejected.\n"
+        "After restoring new records, run rescanblockchain without "
+        "arguments to complete historical recovery.\n"
+        "Spending remains disabled while recovery is incomplete.\n"
+        "Unknown addresses absent from the backup cannot be recovered "
+        "by rescanning alone.\n",
+        {
+            {"filename", RPCArg::Type::STR, RPCArg::Optional::NO,
+                "Protected grouped recovery file path on the RPC server"},
+        },
+        RPCResult{
+            RPCResult::Type::OBJ, "", "",
+            {
+                {RPCResult::Type::BOOL, "imported",
+                    "Whether the import succeeded"},
+                {RPCResult::Type::BOOL, "pq_recovery_pending",
+                    "Whether historical recovery remains pending"},
+            }
+        },
+        RPCExamples{
+            HelpExampleCli("importmercaweave",
+                "\"/secure/backup.pqgroup\"")
+        },
+        [&](const RPCHelpMan&, const JSONRPCRequest& request) -> UniValue
+        {
+            const auto pwallet = GetWalletForJSONRPCRequest(request);
+            if (!pwallet) return UniValue::VNULL;
+
+            const auto filename = request.params[0].get_str();
+
+            if (filename.find('\0') != std::string::npos) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER,
+                    "Portable recovery filename contains a NUL character.");
+            }
+
+            const auto record =
+                pqportable::ReadProtectedMetadataFile(
+                    fs::PathFromString(filename),
+                    pqportable::GROUP_MIN_RECORD_SIZE,
+                    pqportable::GROUP_MAX_RECORD_SIZE);
+
+            if (!record) {
+                throw JSONRPCError(RPC_WALLET_ERROR,
+                    util::ErrorString(record).original);
+            }
+
+            LOCK(pwallet->cs_wallet);
+            EnsureWalletIsUnlocked(*pwallet);
+
+            const auto result = pwallet->ImportMercaWeaveRecords(*record);
+
+            if (!result) {
+                throw JSONRPCError(RPC_WALLET_ERROR,
+                    util::ErrorString(result).original);
+            }
+
+            UniValue response(UniValue::VOBJ);
+            response.pushKV("imported", true);
+            response.pushKV("pq_recovery_pending",
+                            pwallet->PQRecoveryPending());
+            return response;
+        },
+    };
+}
+
 RPCHelpMan extendpqrecoveryrange()
 {
     return RPCHelpMan{

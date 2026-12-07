@@ -629,7 +629,8 @@ util::Result<void> WriteProtectedFile(
     return {};
 }
 
-util::Result<SecureBytes> ReadProtectedFile(
+template<typename Buffer>
+static util::Result<Buffer> ReadProtectedFileImpl(
     const fs::path& filename,
     std::size_t minimum_size,
     std::size_t maximum_size)
@@ -672,7 +673,7 @@ util::Result<SecureBytes> ReadProtectedFile(
             "ownership, ACL or type.");
     }
 
-    SecureBytes record(
+    Buffer record(
         static_cast<size_t>(size.QuadPart));
 
     if (!ReadAll(input.value, record)) {
@@ -703,6 +704,26 @@ util::Result<SecureBytes> ReadProtectedFile(
     }
 
     return record;
+}
+
+
+util::Result<SecureBytes> ReadProtectedFile(
+    const fs::path& filename,
+    std::size_t minimum_size,
+    std::size_t maximum_size)
+{
+    return ReadProtectedFileImpl<SecureBytes>(
+        filename, minimum_size, maximum_size);
+}
+
+util::Result<std::vector<unsigned char>>
+ReadProtectedMetadataFile(
+    const fs::path& filename,
+    std::size_t minimum_size,
+    std::size_t maximum_size)
+{
+    return ReadProtectedFileImpl<std::vector<unsigned char>>(
+        filename, minimum_size, maximum_size);
 }
 
 } // namespace wallet::pqportable

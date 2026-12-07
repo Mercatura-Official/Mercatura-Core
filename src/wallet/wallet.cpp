@@ -2296,6 +2296,7 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
         LOCK(cs_wallet);
 
         if (!PQRecoveryPending() ||
+            (m_pq_group_records && !m_pq_group_verified) ||
             start_height != 0 ||
             start_block != Params().GetConsensus().hashGenesisBlock ||
             max_height.has_value() || !fUpdate) {
@@ -2525,6 +2526,11 @@ util::Result<void> CWallet::CompleteMercaturaPQRecovery(
         return util::Error{Untranslated("No native PQ recovery is pending.")};
     }
 
+    if (m_pq_group_records && !m_pq_group_verified) {
+        return util::Error{
+            Untranslated("MercaWeave authentication is required before completing recovery.")};
+    }
+
     if (!reserver.isReserved() ||
         &reserver.m_wallet != this ||
         !reserver.m_native_recovery_scan ||
@@ -2638,12 +2644,20 @@ util::Result<void> CWallet::CompleteMercaturaPQRecovery(
         locator.IsNull() ||
         !endpoint_is_current() ||
         !batch.WriteBestBlock(locator) ||
+        (m_pq_group_records && !batch.WritePQGroupCatchup(locator)) ||
         !batch.WriteWalletFlags(flags) ||
         !batch.TxnCommit()) {
         return abort();
     }
 
     m_wallet_flags = flags;
+
+    if (m_pq_group_records) {
+        m_pq_group_catchup_locator = std::move(locator);
+        m_pq_group_catchup_pending = false;
+        m_pq_group_catchup_error.clear();
+    }
+
     reserver.m_native_recovery_scan.reset();
 
     MarkDirty();
@@ -5172,6 +5186,10 @@ void CWallet::CatchUpPQGroups()
     int start, end;
     {
         LOCK(cs_wallet);
+        // A portable recovery requires one verified full scan.
+        // The legacy worker must not independently advance its cursor.
+        if (PQRecoveryPending()) return;
+
         if (!HaveChain() || !m_pq_group_verified || !m_pq_group_catchup_pending ||
             m_pq_group_replaying || m_last_block_processed_height < 0 || !reserver.reserve()) return;
         const int tip = GetLastBlockHeight();
@@ -5955,7 +5973,7 @@ util::Result<void> CWallet::ExtendMercaturaPQRecoveryRange(
         !m_mercatura_pq_state->IsSupported() ||
         IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) ||
         IsWalletFlagSet(WALLET_FLAG_EXTERNAL_SIGNER) ||
-        IsWalletFlagSet(WALLET_FLAG_MERCAWEAVE)) {
+        (m_pq_group_records && !m_pq_group_verified)) {
         return util::Error{
             Untranslated("Native PQ recovery range extension is unavailable.")};
     }

@@ -432,6 +432,292 @@ BOOST_AUTO_TEST_CASE(private_key_reference_and_rejections)
         master_record, metadata.genesis));
 }
 
+
+BOOST_AUTO_TEST_CASE(grouped_portable_codec_boundaries)
+{
+    using namespace wallet::pqportable;
+
+    // Synthetic public metadata: this test qualifies the codec,
+    // not private derivation or wallet ownership authentication.
+    PQGroupRecords records;
+    std::array<unsigned char, 32> seed{};
+
+    for (size_t i = 0; i < 32; ++i) {
+        records.genesis[i] = static_cast<unsigned char>(i);
+        seed[i] = static_cast<unsigned char>(i + 32);
+    }
+
+    struct Vector {
+        size_t count;
+        size_t bytes;
+        const char* mac;
+    };
+
+    // Independently generated using Python struct and hmac.
+    const Vector vectors[]{
+        {1U, 2098U, "dd72b339a693f2559f7faab9e77cae87cc70b4ca44e84bae83ef1b26e142a4d4d1b11c41213436dd671537d6764f796d"},
+        {252U, 503345U, "7aa5b9ad2b3ed6f4366eda299f5fe52db97d417c67844d2423b169ba327941c7442f8ea0b38da521fedbe374ebff4c00"},
+        {253U, 505344U, "e43fe5917605a8667d8112c3e6ec7070645c9c34fadb6fe8ac245e2c06cb3323d67af193bd3f13606cb38326b4a0ff1c"},
+        {4096U, 8179815U, "ee49de890451e4b30d0893099e7f88aa50ef2d0db35c674f860b966c5b7af158b45eb7a56543ad485cd50df0e187c344"},
+    };
+
+    BOOST_CHECK(!EncodeGroupRecords(records));
+
+    for (const auto& vector : vectors) {
+        BOOST_TEST_CONTEXT("record count " << vector.count) {
+            records.issued.clear();
+
+            for (size_t i = 0; i < vector.count; ++i) {
+                PQGroupRecord record;
+                record.group = static_cast<uint32_t>(i / 64);
+                record.address = static_cast<uint32_t>(i % 64);
+                record.pk.fill(0x5a);
+
+                for (size_t j = 0; j < 4; ++j) {
+                    record.nonce[j] =
+                        static_cast<unsigned char>(i >> (8 * j));
+                }
+
+                records.issued.push_back(record);
+            }
+
+            BOOST_REQUIRE(records.StructurallyValid());
+
+            records.mac = records.Authenticate(seed);
+
+            const auto expected_mac = ParseHex(vector.mac);
+
+            BOOST_CHECK_EQUAL_COLLECTIONS(
+                records.mac.begin(), records.mac.end(),
+                expected_mac.begin(), expected_mac.end());
+
+            const auto encoded = EncodeGroupRecords(records);
+
+            BOOST_REQUIRE(encoded);
+            BOOST_REQUIRE_EQUAL(encoded->size(), vector.bytes);
+
+            // Independent byte-level construction.
+            std::vector<unsigned char> expected{
+                'M','C','A','P','Q','G','R','P'
+            };
+
+            expected.reserve(vector.bytes);
+
+            auto le32 = [&](uint32_t value) {
+                for (unsigned j = 0; j < 4; ++j) {
+                    expected.push_back(
+                        static_cast<unsigned char>(value >> (8 * j)));
+                }
+            };
+
+            le32(1);
+            le32(1);
+            le32(1);
+
+            expected.insert(expected.end(),
+                records.genesis.begin(), records.genesis.end());
+
+            if (vector.count < 253) {
+                expected.push_back(
+                    static_cast<unsigned char>(vector.count));
+            } else {
+                expected.push_back(253);
+                expected.push_back(
+                    static_cast<unsigned char>(vector.count));
+                expected.push_back(
+                    static_cast<unsigned char>(vector.count >> 8));
+            }
+
+            for (const auto& record : records.issued) {
+                le32(record.account);
+                expected.push_back(record.purpose);
+                le32(record.group);
+                le32(record.address);
+
+                expected.insert(expected.end(),
+                    record.pk.begin(), record.pk.end());
+
+                expected.insert(expected.end(),
+                    record.nonce.begin(), record.nonce.end());
+            }
+
+            expected.insert(expected.end(),
+                expected_mac.begin(), expected_mac.end());
+
+            BOOST_CHECK(*encoded == expected);
+
+            const auto decoded =
+                DecodeGroupRecords(*encoded, records.genesis);
+
+            BOOST_REQUIRE(decoded);
+
+            BOOST_CHECK_EQUAL(decoded->version, 1U);
+            BOOST_CHECK_EQUAL(decoded->derivation, 1U);
+            BOOST_CHECK(decoded->genesis == records.genesis);
+            BOOST_CHECK(decoded->issued == records.issued);
+            BOOST_CHECK(decoded->mac == records.mac);
+
+            const auto reencoded = EncodeGroupRecords(*decoded);
+
+            BOOST_REQUIRE(reencoded);
+            BOOST_CHECK(*reencoded == *encoded);
+
+            auto truncated = *encoded;
+            truncated.pop_back();
+
+            BOOST_CHECK(!DecodeGroupRecords(
+                truncated, records.genesis));
+
+            auto trailing = *encoded;
+            trailing.push_back(0);
+
+            BOOST_CHECK(!DecodeGroupRecords(
+                trailing, records.genesis));
+
+            auto wrong_network = records.genesis;
+            wrong_network[0] ^= 1;
+
+            BOOST_CHECK(!DecodeGroupRecords(
+                *encoded, wrong_network));
+
+            if (vector.count == 1) {
+                // Magic and all three version fields.
+                for (size_t offset : {0U, 8U, 12U, 16U}) {
+                    auto malformed = *encoded;
+                    malformed[offset] ^= 0x80;
+
+                    BOOST_CHECK(!DecodeGroupRecords(
+                        malformed, records.genesis));
+                }
+
+                auto noncanonical = *encoded;
+                noncanonical.erase(noncanonical.begin() + 52);
+                noncanonical.insert(
+                    noncanonical.begin() + 52, {253, 1, 0});
+
+                BOOST_CHECK(!DecodeGroupRecords(
+                    noncanonical, records.genesis));
+
+                auto zero_count = *encoded;
+                zero_count[52] = 0;
+
+                BOOST_CHECK(!DecodeGroupRecords(
+                    zero_count, records.genesis));
+
+                auto excessive_count = *encoded;
+                excessive_count.erase(excessive_count.begin() + 52);
+                excessive_count.insert(
+                    excessive_count.begin() + 52, {253, 1, 16});
+
+                BOOST_CHECK(!DecodeGroupRecords(
+                    excessive_count, records.genesis));
+
+                // Invalid purpose and address position.
+                auto invalid_purpose = *encoded;
+                invalid_purpose[57] = 3;
+
+                BOOST_CHECK(!DecodeGroupRecords(
+                    invalid_purpose, records.genesis));
+
+                auto invalid_address = *encoded;
+                invalid_address[62] = 64;
+
+                BOOST_CHECK(!DecodeGroupRecords(
+                    invalid_address, records.genesis));
+            }
+        }
+    }
+
+    // One record beyond the supported maximum.
+    auto extra = records.issued.back();
+    extra.group = 64;
+    extra.address = 0;
+    extra.nonce[0] = 0;
+    extra.nonce[1] = 16;
+
+    records.issued.push_back(extra);
+
+    BOOST_CHECK(!EncodeGroupRecords(records));
+
+    // Duplicate records must not serialize as valid ownership.
+    records.issued.resize(2);
+    records.issued[1] = records.issued[0];
+
+    BOOST_CHECK(!EncodeGroupRecords(records));
+}
+
+
+#ifndef WIN32
+
+BOOST_AUTO_TEST_CASE(grouped_protected_metadata_maximum)
+{
+    using namespace wallet::pqportable;
+
+    const auto directory =
+        m_path_root / "grouped-portable-maximum";
+
+    BOOST_REQUIRE(fs::create_directory(directory));
+    BOOST_REQUIRE_EQUAL(chmod(directory.c_str(), 0700), 0);
+
+    const auto path = directory / "maximum.pqgroup";
+
+    std::vector<unsigned char> original(
+        GROUP_MAX_RECORD_SIZE, 0x5a);
+
+    BOOST_REQUIRE(WriteProtectedFile(path, original));
+
+    const auto loaded = ReadProtectedMetadataFile(
+        path, GROUP_MIN_RECORD_SIZE, GROUP_MAX_RECORD_SIZE);
+
+    BOOST_REQUIRE(loaded);
+    BOOST_REQUIRE_EQUAL(loaded->size(), GROUP_MAX_RECORD_SIZE);
+    BOOST_CHECK(*loaded == original);
+
+    // Existing files must never be replaced.
+    BOOST_CHECK(!WriteProtectedFile(path, original));
+
+    // Enforce the exact configured upper bound.
+    BOOST_CHECK(!ReadProtectedMetadataFile(
+        path, GROUP_MIN_RECORD_SIZE, GROUP_MAX_RECORD_SIZE - 1));
+
+    // Preserve filesystem protections for public metadata.
+    BOOST_REQUIRE_EQUAL(chmod(path.c_str(), 0644), 0);
+
+    BOOST_CHECK(!ReadProtectedMetadataFile(
+        path, GROUP_MIN_RECORD_SIZE, GROUP_MAX_RECORD_SIZE));
+
+    BOOST_REQUIRE_EQUAL(chmod(path.c_str(), 0600), 0);
+
+    const auto alias = directory / "alias.pqgroup";
+
+    BOOST_REQUIRE_EQUAL(link(path.c_str(), alias.c_str()), 0);
+
+    BOOST_CHECK(!ReadProtectedMetadataFile(
+        path, GROUP_MIN_RECORD_SIZE, GROUP_MAX_RECORD_SIZE));
+
+    BOOST_CHECK(!ReadProtectedMetadataFile(
+        alias, GROUP_MIN_RECORD_SIZE, GROUP_MAX_RECORD_SIZE));
+
+    BOOST_REQUIRE(fs::remove(alias));
+
+    BOOST_REQUIRE_EQUAL(
+        symlink(path.c_str(), alias.c_str()), 0);
+
+    BOOST_CHECK(!ReadProtectedMetadataFile(
+        alias, GROUP_MIN_RECORD_SIZE, GROUP_MAX_RECORD_SIZE));
+
+    BOOST_REQUIRE(fs::remove(alias));
+
+    const auto final_record = ReadProtectedMetadataFile(
+        path, GROUP_MIN_RECORD_SIZE, GROUP_MAX_RECORD_SIZE);
+
+    BOOST_REQUIRE(final_record);
+    BOOST_CHECK(*final_record == original);
+}
+
+#endif
+
 BOOST_AUTO_TEST_SUITE_END()
+
 
 } // namespace wallet

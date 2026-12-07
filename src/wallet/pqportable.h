@@ -6,6 +6,7 @@
 #define BITCOIN_WALLET_PQPORTABLE_H
 
 #include <support/allocators/secure.h>
+#include <wallet/pqgroup_records.h>
 
 #include <array>
 #include <cstddef>
@@ -157,6 +158,42 @@ struct DecodedPrivateKey {
  * verify its commitment before accepting ownership.
  */
 [[nodiscard]] std::optional<DecodedPrivateKey> DecodePrivateKey(
+    std::span<const unsigned char> record,
+    const GenesisBytes& expected_genesis);
+
+
+/** Portable MercaWeave metadata; contains no private seed. */
+inline constexpr std::array<unsigned char, 8> GROUP_MAGIC{
+    'M', 'C', 'A', 'P', 'Q', 'G', 'R', 'P'
+};
+
+inline constexpr std::size_t GROUP_HEADER_SIZE{12};
+inline constexpr std::size_t GROUP_COUNT_OFFSET{52};
+inline constexpr std::size_t GROUP_ENTRY_SIZE{1997};
+
+inline constexpr std::size_t GROUP_MIN_RECORD_SIZE{
+    GROUP_COUNT_OFFSET + 1 + GROUP_ENTRY_SIZE + MAC_SIZE
+};
+
+inline constexpr std::size_t GROUP_MAX_RECORD_SIZE{
+    GROUP_COUNT_OFFSET + 3 +
+    PQGroupRecords::MAX_RECORDS * GROUP_ENTRY_SIZE + MAC_SIZE
+};
+
+static_assert(GROUP_MIN_RECORD_SIZE == 2098);
+static_assert(GROUP_MAX_RECORD_SIZE == 8179815);
+
+/** Encode existing canonical authenticated grouped records. */
+// Public, privacy-sensitive metadata; contains no private keys.
+[[nodiscard]] std::optional<std::vector<unsigned char>> EncodeGroupRecords(
+    const PQGroupRecords& records);
+
+/**
+ * Decode bounded, canonical, network-bound grouped metadata.
+ * This does NOT establish ownership or authenticate the MAC.
+ * The wallet must authenticate and regenerate every record.
+ */
+[[nodiscard]] std::optional<PQGroupRecords> DecodeGroupRecords(
     std::span<const unsigned char> record,
     const GenesisBytes& expected_genesis);
 

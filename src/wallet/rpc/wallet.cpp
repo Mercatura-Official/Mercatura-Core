@@ -983,6 +983,8 @@ RPCHelpMan exportpqseed();
 RPCHelpMan importpqseed();
 RPCHelpMan exportpqprivkey();
 RPCHelpMan importpqprivkey();
+RPCHelpMan exportmercaweave();
+RPCHelpMan importmercaweave();
 RPCHelpMan extendpqrecoveryrange();
 RPCHelpMan restorewallet();
 
@@ -1037,6 +1039,8 @@ std::span<const CRPCCommand> GetWalletRPCCommands()
         {"wallet", &importpqseed},
         {"wallet", &exportpqprivkey},
         {"wallet", &importpqprivkey},
+        {"wallet", &exportmercaweave},
+        {"wallet", &importmercaweave},
         {"wallet", &extendpqrecoveryrange},
         {"wallet", &bumpfee},
         {"wallet", &psbtbumpfee},

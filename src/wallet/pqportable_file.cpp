@@ -238,7 +238,8 @@ util::Result<void> WriteProtectedFile(
 #endif
 }
 
-util::Result<SecureBytes> ReadProtectedFile(
+template<typename Buffer>
+static util::Result<Buffer> ReadProtectedFileImpl(
     const fs::path& path,
     std::size_t minimum_size,
     std::size_t maximum_size)
@@ -286,7 +287,7 @@ util::Result<SecureBytes> ReadProtectedFile(
             "Invalid portable file size, ownership, permissions or type.");
     }
 
-    SecureBytes record(static_cast<size_t>(st.st_size));
+    Buffer record(static_cast<size_t>(st.st_size));
 
     if (!ReadAll(input.fd, record)) {
         return FileError("Cannot read complete portable record.");
@@ -314,6 +315,26 @@ util::Result<SecureBytes> ReadProtectedFile(
 
     return record;
 #endif
+}
+
+
+util::Result<SecureBytes> ReadProtectedFile(
+    const fs::path& path,
+    std::size_t minimum_size,
+    std::size_t maximum_size)
+{
+    return ReadProtectedFileImpl<SecureBytes>(
+        path, minimum_size, maximum_size);
+}
+
+util::Result<std::vector<unsigned char>>
+ReadProtectedMetadataFile(
+    const fs::path& path,
+    std::size_t minimum_size,
+    std::size_t maximum_size)
+{
+    return ReadProtectedFileImpl<std::vector<unsigned char>>(
+        path, minimum_size, maximum_size);
 }
 
 } // namespace wallet::pqportable

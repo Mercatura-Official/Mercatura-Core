@@ -1220,6 +1220,388 @@ class MercaturaPQPortableTest(BitcoinTestFramework):
         self.log.info("Imported key database corruption rejection passed")
         self.log.info("Extended individual PQ security qualification passed")
 
+        self.log.info("Qualifying authenticated MercaWeave portability")
+
+        import hashlib
+        import hmac
+
+        node.createwallet(wallet_name="group_portable_source")
+        grouped = node.get_wallet_rpc("group_portable_source")
+
+        early_group = directory / "group-early.pqgroup"
+        full_group = directory / "group-full.pqgroup"
+        group_seed = directory / "group-master.pqseed"
+
+        first = grouped.getnewmercaweaveaddress()
+        grouped.exportmercaweave(str(early_group))
+        grouped.exportpqseed(str(group_seed))
+
+        # Exercise the 64-address rollover and all purpose domains.
+        receive_addresses = [first] + [
+            grouped.getnewmercaweaveaddress()
+            for _ in range(64)
+        ]
+
+        change_address = grouped.getnewmercaweaveaddress(
+            "", 7, "change")
+
+        mining_group = grouped.getnewmercaweaveaddress(
+            "", 7, "mining")
+
+        other_account = grouped.getnewmercaweaveaddress(
+            "", 4294967295, "receive")
+
+        addresses = receive_addresses + [
+            change_address, mining_group, other_account,
+        ]
+
+        assert_equal(len(set(addresses)), 68)
+
+        assert_equal(
+            grouped.getaddressinfo(receive_addresses[63])[
+                "pq_address_index"], 63)
+
+        assert_equal(
+            grouped.getaddressinfo(receive_addresses[64])[
+                "pq_address_index"], 0)
+
+        assert_equal(
+            grouped.getaddressinfo(receive_addresses[64])[
+                "pq_group_index"], 1)
+
+        assert_equal(
+            grouped.exportmercaweave(str(full_group)),
+            {"exported": True})
+
+        raw_group = full_group.read_bytes()
+        raw_seed = group_seed.read_bytes()
+
+        # Independent serialization and authentication verification.
+        assert_equal(raw_group[:8], b"MCAPQGRP")
+        assert_equal(struct.unpack_from("<III", raw_group, 8),
+                     (1, 1, 1))
+        assert_equal(raw_group[20:52], raw_seed[12:44])
+        assert_equal(raw_group[52], 68)
+        assert_equal(len(raw_group), 53 + 68 * 1997 + 48)
+
+        master = raw_seed[64:96]
+        domain = b"Mercatura/PQGroupCWalletRecords/v1"
+
+        assert_equal(
+            hmac.new(master, domain + raw_group[12:-48],
+                     hashlib.sha3_384).digest(),
+            raw_group[-48:])
+
+        assert_raises_rpc_error(
+            -4, "authentication failed",
+            recipient.importmercaweave, str(full_group))
+
+        assert_raises_rpc_error(
+            -4, "Existing destinations are never overwritten",
+            grouped.exportmercaweave, str(full_group))
+
+        # Create historical deposits before importing ownership.
+        grouped_funding = funder.sendmany("", {
+            receive_addresses[0]: Decimal("2.00"),
+            receive_addresses[1]: Decimal("2.00"),
+            receive_addresses[64]: Decimal("2.00"),
+        })
+
+        self.mine(mining_address, 1)
+
+        for encrypted_group in (False, True):
+            name = f"group-portable-target-{encrypted_group}"
+            password = "disposable-group-portability-passphrase"
+
+            node.createwallet(
+                wallet_name=name,
+                blank=True,
+                passphrase=password if encrypted_group else "")
+
+            target = node.get_wallet_rpc(name)
+
+            if encrypted_group:
+                target.walletpassphrase(password, 600)
+
+            target.importpqseed(str(group_seed))
+
+            # Corruption with an invalid MAC.
+            damaged = bytearray(raw_group)
+            damaged[-1] ^= 1
+
+            # Corruption with a valid MAC but an invalid derived nonce.
+            forged = bytearray(raw_group)
+            forged[53 + 1997 - 1] ^= 1
+            forged[-48:] = hmac.new(
+                master, domain + forged[12:-48],
+                hashlib.sha3_384).digest()
+
+            # Wrong-network record.
+            wrong_network = bytearray(raw_group)
+            wrong_network[20] ^= 1
+
+            # Trailing bytes and unsupported format version.
+            wrong_version = bytearray(raw_group)
+            wrong_version[8] = 2
+
+            for suffix, contents in (
+                ("mac", damaged),
+                ("derived", forged),
+                ("network", wrong_network),
+                ("trailing", raw_group + b"\x00"),
+                ("version", wrong_version),
+            ):
+                bad = directory / f"{name}-{suffix}.pqgroup"
+
+                # Copy the protected file's platform-specific security
+                # by creating it through the protected directory.
+                with open(bad, "xb") as handle:
+                    handle.write(contents)
+
+                if os.name != "nt":
+                    bad.chmod(0o600)
+                else:
+                    subprocess.check_call([
+                        "icacls", str(bad),
+                        "/inheritance:r",
+                        "/grant:r", f"*{owner_sid}:F",
+                    ])
+
+                expected_error = (
+                    "deterministic record verification failed"
+                    if suffix == "derived" else
+                    "authentication failed"
+                    if suffix == "mac" else
+                    "Invalid or wrong-network"
+                )
+
+                assert_raises_rpc_error(
+                    -4, expected_error,
+                    target.importmercaweave, str(bad))
+
+            assert_equal(
+                target.importmercaweave(str(early_group)),
+                {"imported": True, "pq_recovery_pending": True})
+
+            assert target.getaddressinfo(first)["ismine"]
+            assert not target.getaddressinfo(
+                receive_addresses[64])["ismine"]
+
+            assert_equal(
+                target.importmercaweave(str(full_group)),
+                {"imported": True, "pq_recovery_pending": True})
+
+            for address in addresses:
+                info = target.getaddressinfo(address)
+                assert info["ismine"]
+                assert info["pq_group_authenticated"]
+
+            assert_raises_rpc_error(
+                -4, "reduce or conflict",
+                target.importmercaweave, str(early_group))
+
+            # The same forged record must also be rejected
+            # by the existing authenticated range conflict check.
+            assert_raises_rpc_error(
+                -4, "reduce or conflict",
+                target.importmercaweave,
+                str(directory / f"{name}-derived.pqgroup"))
+
+
+            assert_equal(
+                target.getwalletinfo()["accounting_complete"], False)
+
+            assert_raises_rpc_error(
+                -4, "", target.getbalance)
+
+            # Persistent recovery must survive unload/reload.
+            node.unloadwallet(name)
+            node.loadwallet(name)
+            target = node.get_wallet_rpc(name)
+
+            assert_equal(
+                target.getwalletinfo()["pq_recovery_pending"], True)
+
+            assert_equal(
+                target.getwalletinfo()["pq_group_catchup_pending"], True)
+
+            assert target.getaddressinfo(first)["ismine"]
+
+            self.log.info(
+                f"Qualifying pending grouped recovery across node restart: "
+                f"encrypted={encrypted_group}")
+
+            self.restart_node(0)
+            node = self.nodes[0]
+
+            # Node restart regenerates RPC authentication credentials.
+            # Reacquire every wallet proxy used after the restart.
+            for wallet_name in (
+                    name, "portable_recipient", "group_portable_source"):
+                if wallet_name not in node.listwallets():
+                    node.loadwallet(wallet_name)
+
+            target = node.get_wallet_rpc(name)
+            recipient = node.get_wallet_rpc("portable_recipient")
+            grouped = node.get_wallet_rpc("group_portable_source")
+
+            info = target.getwalletinfo()
+            assert_equal(info["pq_recovery_pending"], True)
+            assert_equal(info["pq_group_catchup_pending"], True)
+            assert_equal(info["accounting_complete"], False)
+
+            assert_raises_rpc_error(-4, "", target.getbalance)
+
+            for address in addresses:
+                info = target.getaddressinfo(address)
+                assert info["ismine"]
+                assert info["pq_group_authenticated"]
+
+            if encrypted_group:
+                assert_raises_rpc_error(
+                    -13, "",
+                    target.importmercaweave, str(full_group))
+
+                target.walletpassphrase(password, 600)
+
+            target.rescanblockchain()
+
+            assert_equal(
+                target.getwalletinfo()["pq_recovery_pending"], False)
+
+            assert_equal(
+                target.getwalletinfo()["pq_group_catchup_pending"], False)
+
+            assert_equal(
+                target.getwalletinfo()["accounting_complete"], True)
+
+            assert_equal(target.getbalance(), Decimal("6.00"))
+
+            self.log.info(
+                f"Qualifying completed grouped recovery across node restart: "
+                f"encrypted={encrypted_group}")
+
+            self.restart_node(0)
+            node = self.nodes[0]
+
+            # Node restart regenerates RPC authentication credentials.
+            # Reacquire every wallet proxy used after the restart.
+            for wallet_name in (
+                    name, "portable_recipient", "group_portable_source"):
+                if wallet_name not in node.listwallets():
+                    node.loadwallet(wallet_name)
+
+            target = node.get_wallet_rpc(name)
+            recipient = node.get_wallet_rpc("portable_recipient")
+            grouped = node.get_wallet_rpc("group_portable_source")
+
+            # Startup deliberately marks grouped catchup pending
+            # until the persisted cursor is reconciled with the active
+            # chain. The background worker must complete this without
+            # manual rescanning or access to private key material.
+            assert_equal(
+                target.getwalletinfo()["pq_recovery_pending"], False)
+
+            if encrypted_group:
+                assert_equal(
+                    target.getwalletinfo()["unlocked_until"], 0)
+
+            self.wait_until(
+                lambda: not target.getwalletinfo()[
+                    "pq_group_catchup_pending"],
+                timeout=30)
+
+            info = target.getwalletinfo()
+            assert_equal(info["pq_recovery_pending"], False)
+            assert_equal(info["pq_group_catchup_pending"], False)
+            assert_equal(info["accounting_complete"], True)
+            assert_equal(target.getbalance(), Decimal("6.00"))
+
+            if encrypted_group:
+                assert_equal(
+                    target.getwalletinfo()["unlocked_until"], 0)
+
+            self.log.info(
+                f"Automatic grouped startup reconciliation passed: "
+                f"encrypted={encrypted_group}")
+
+            for address in addresses:
+                info = target.getaddressinfo(address)
+                assert info["ismine"]
+                assert info["pq_group_authenticated"]
+
+            if encrypted_group:
+                target.walletpassphrase(password, 600)
+
+            # Identical imports must not restart recovery.
+            assert_equal(
+                target.importmercaweave(str(full_group)),
+                {"imported": True, "pq_recovery_pending": False})
+
+            exported = directory / f"{name}-roundtrip.pqgroup"
+            target.exportmercaweave(str(exported))
+            assert_equal(exported.read_bytes(), raw_group)
+
+            # Verify raw and PSBT signing using recovered group keys.
+            coins = [
+                coin for coin in target.listunspent()
+                if coin["txid"] == grouped_funding
+            ]
+
+            assert_equal(len(coins), 3)
+
+            inputs = [
+                {"txid": coin["txid"], "vout": coin["vout"]}
+                for coin in coins
+            ]
+
+            outputs = {recipient.getnewaddress(): Decimal("5.50")}
+
+            unsigned = node.createrawtransaction(inputs, outputs)
+            signed = target.signrawtransactionwithwallet(unsigned)
+
+            assert signed["complete"]
+            assert node.testmempoolaccept([signed["hex"]])[0]["allowed"]
+
+            psbt = node.createpsbt(inputs, outputs)
+            processed = target.walletprocesspsbt(psbt)
+            assert processed["complete"]
+
+            finalized = node.finalizepsbt(processed["psbt"])
+            assert finalized["complete"]
+            assert node.testmempoolaccept(
+                [finalized["hex"]])[0]["allowed"]
+
+            # Check next-address derivation without spending the
+            # shared fixture deposits before the second restore.
+            next_address = target.getnewmercaweaveaddress()
+
+            if not encrypted_group:
+                expected_next = grouped.getnewmercaweaveaddress()
+
+            assert_equal(next_address, expected_next)
+
+            if encrypted_group:
+                # Both restores have now independently qualified
+                # signing against the shared historical deposits.
+                # Broadcast only after the final restore.
+                spending_txid = node.sendrawtransaction(
+                    finalized["hex"])
+
+                self.mine(mining_address, 1)
+
+                assert target.gettransaction(
+                    spending_txid)["confirmations"] >= 1
+
+                assert_equal(
+                    target.getbalance(), Decimal("0.00"))
+
+                target.walletlock()
+
+            node.unloadwallet(name)
+
+        self.log.info("Authenticated MercaWeave portability passed")
+
 
 
 

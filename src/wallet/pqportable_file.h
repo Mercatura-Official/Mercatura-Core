@@ -36,6 +36,17 @@ namespace wallet::pqportable {
     std::size_t minimum_size,
     std::size_t maximum_size);
 
+/**
+ * Read protected public recovery metadata without using locked memory.
+ * All filesystem and size protections remain identical to secret reads.
+ * Never use this interface for master seeds or private keys.
+ */
+[[nodiscard]] util::Result<std::vector<unsigned char>>
+ReadProtectedMetadataFile(
+    const fs::path& path,
+    std::size_t minimum_size,
+    std::size_t maximum_size);
+
 } // namespace wallet::pqportable
 
 #endif // BITCOIN_WALLET_PQPORTABLE_FILE_H

@@ -614,6 +614,453 @@ BOOST_AUTO_TEST_CASE(stale_grouped_utxo_during_authentication)
     notifications.reset();
 }
 
+
+BOOST_AUTO_TEST_CASE(grouped_portable_import_atomicity)
+{
+    PausedChain chain{*m_node.chain};
+
+    auto open = [&](const fs::path& path) {
+        DatabaseOptions options;
+        DatabaseStatus status;
+        bilingual_str error;
+        auto db = MakeSQLiteDatabase(path, options, status, error);
+        BOOST_REQUIRE_MESSAGE(db, error.original);
+        return db;
+    };
+
+    CWallet source(&chain, "group-portable-source",
+        open(m_path_root / "group-portable-source"));
+
+    {
+        LOCK(source.cs_wallet);
+        source.SetWalletFlag(
+            WALLET_FLAG_DESCRIPTORS | WALLET_FLAG_BLANK_WALLET);
+        BOOST_REQUIRE(source.InitializeMercaturaPQWallet());
+    }
+
+    const auto seed = source.ExportMercaturaPQSeed();
+    BOOST_REQUIRE(seed);
+
+    const auto destination = source.GetNewPQGroupDestination("group");
+    BOOST_REQUIRE(destination);
+
+    const auto portable = source.ExportMercaWeaveRecords();
+    BOOST_REQUIRE(portable);
+
+    const auto script = GetScriptForDestination(*destination);
+    const auto funded = Fund(script, 7 * COIN);
+
+    const auto genesis = Params().GetConsensus().hashGenesisBlock;
+    const int height = chain.getHeight().value();
+    const auto tip = chain.getBlockHash(height);
+
+    const auto path = m_path_root / "group-portable-target";
+    auto db = std::make_unique<FaultDatabase>(open(path));
+    auto& fault = db->fault;
+
+    auto target = std::make_unique<CWallet>(
+        &chain, "group-portable-target", std::move(db));
+
+    {
+        LOCK(target->cs_wallet);
+        target->SetWalletFlag(
+            WALLET_FLAG_DESCRIPTORS | WALLET_FLAG_BLANK_WALLET);
+        target->SetLastBlockProcessed(height, tip);
+        BOOST_REQUIRE(target->RestoreMercaturaPQSeed(*seed));
+    }
+
+    {
+        WalletRescanReserver reserver(*target);
+        BOOST_REQUIRE(reserver.reserve());
+
+        const auto result = target->ScanForWalletTransactions(
+            genesis, 0, std::nullopt, reserver,
+            true, false, false, true);
+
+        BOOST_REQUIRE(result.status == CWallet::ScanResult::SUCCESS);
+
+        BOOST_REQUIRE(target->CompleteMercaturaPQRecovery(
+            genesis, 0, result, reserver));
+    }
+
+    auto logical_records = [&]() {
+        MockableData records;
+        auto batch = target->GetDatabase().MakeBatch();
+        auto cursor = batch->GetNewCursor();
+        DataStream key, value;
+
+        while (cursor->Next(key, value) ==
+                DatabaseCursor::Status::MORE) {
+            records.emplace(
+                SerializeData{key.begin(), key.end()},
+                SerializeData{value.begin(), value.end()});
+            key.clear();
+            value.clear();
+        }
+
+        return records;
+    };
+
+    const auto before = logical_records();
+
+    const std::vector<std::string> write_faults{
+        DBKeys::PQGROUP_REQUIRED,
+        DBKeys::PQGROUP_RECORDS,
+        DBKeys::PQGROUP_MONITORING,
+        "mercaturapqgroupcatchup",
+        DBKeys::MERCATURA_PQ_KEY_LOCATOR,
+        DBKeys::MERCATURA_PQ_STATE,
+        DBKeys::FLAGS,
+    };
+
+    auto unchanged = [&]() {
+        LOCK(target->cs_wallet);
+        BOOST_CHECK(!target->PQRecoveryPending());
+        BOOST_CHECK(!target->IsWalletFlagSet(WALLET_FLAG_MERCAWEAVE));
+        BOOST_CHECK(!target->IsMine(script));
+        BOOST_CHECK(logical_records() == before);
+    };
+
+    for (const bool throws : {false, true}) {
+        for (const auto& record : write_faults) {
+            fault.record = record;
+            fault.throws = throws;
+            fault.hits = 0;
+
+            if (throws) {
+                BOOST_CHECK_THROW(
+                    target->ImportMercaWeaveRecords(*portable),
+                    std::runtime_error);
+            } else {
+                BOOST_CHECK(!target->ImportMercaWeaveRecords(*portable));
+            }
+
+            BOOST_CHECK_EQUAL(fault.hits, 1U);
+            unchanged();
+        }
+
+        fault.commit = true;
+        fault.throws = throws;
+        fault.hits = 0;
+
+        if (throws) {
+            BOOST_CHECK_THROW(
+                target->ImportMercaWeaveRecords(*portable),
+                std::runtime_error);
+        } else {
+            BOOST_CHECK(!target->ImportMercaWeaveRecords(*portable));
+        }
+
+        BOOST_CHECK_EQUAL(fault.hits, 1U);
+        unchanged();
+    }
+
+    fault.throws = false;
+
+    {
+        WalletRescanReserver active(*target);
+        BOOST_REQUIRE(active.reserve());
+        BOOST_CHECK(!target->ImportMercaWeaveRecords(*portable));
+    }
+
+    unchanged();
+
+    BOOST_REQUIRE(target->ImportMercaWeaveRecords(*portable));
+
+    {
+        LOCK(target->cs_wallet);
+        BOOST_CHECK(target->IsMine(script));
+        BOOST_CHECK(target->PQRecoveryPending());
+        BOOST_CHECK(target->PQGroupCatchupPending());
+    }
+
+    {
+        WalletRescanReserver reserver(*target);
+        BOOST_REQUIRE(reserver.reserve());
+
+        const auto result = target->ScanForWalletTransactions(
+            genesis, 0, std::nullopt, reserver,
+            true, false, false, true);
+
+        BOOST_REQUIRE(result.status == CWallet::ScanResult::SUCCESS);
+
+        // The grouped cursor must commit atomically with the
+        // native recovery completion flag.
+        fault.record = "mercaturapqgroupcatchup";
+        fault.hits = 0;
+
+        BOOST_CHECK(!target->CompleteMercaturaPQRecovery(
+            genesis, 0, result, reserver));
+
+        BOOST_CHECK_EQUAL(fault.hits, 1U);
+        BOOST_CHECK(target->PQRecoveryPending());
+        BOOST_CHECK(target->PQGroupCatchupPending());
+
+        BOOST_REQUIRE(target->CompleteMercaturaPQRecovery(
+            genesis, 0, result, reserver));
+    }
+
+    BOOST_CHECK(!target->PQRecoveryPending());
+    BOOST_CHECK(!target->PQGroupCatchupPending());
+
+    {
+        LOCK(target->cs_wallet);
+        BOOST_CHECK(target->mapWallet.contains(funded.vtx[0]->GetHash()));
+    }
+
+    const auto exported = target->ExportMercaWeaveRecords();
+    BOOST_REQUIRE(exported);
+    BOOST_CHECK(*exported == *portable);
+
+    target.reset();
+
+    CWallet reloaded(&chain, "group-portable-reloaded", open(path));
+
+    bilingual_str error;
+    std::vector<bilingual_str> warnings;
+
+    BOOST_REQUIRE_MESSAGE(
+        reloaded.PopulateWalletFromDB(error, warnings) ==
+            DBErrors::LOAD_OK, error.original);
+
+    {
+        LOCK(reloaded.cs_wallet);
+        BOOST_CHECK(reloaded.IsMine(script));
+        BOOST_CHECK(!reloaded.PQRecoveryPending());
+        BOOST_CHECK(reloaded.mapWallet.contains(funded.vtx[0]->GetHash()));
+    }
+
+    const auto roundtrip = reloaded.ExportMercaWeaveRecords();
+    BOOST_REQUIRE(roundtrip);
+    BOOST_CHECK(*roundtrip == *portable);
+}
+
+BOOST_AUTO_TEST_CASE(grouped_portable_import_encrypted_atomicity)
+{
+    PausedChain chain{*m_node.chain};
+
+    auto open = [&](const fs::path& path) {
+        DatabaseOptions options;
+        DatabaseStatus status;
+        bilingual_str error;
+        auto db = MakeSQLiteDatabase(path, options, status, error);
+        BOOST_REQUIRE_MESSAGE(db, error.original);
+        return db;
+    };
+
+    CWallet source(&chain, "group-encrypted-portable-source",
+        open(m_path_root / "group-encrypted-portable-source"));
+
+    {
+        LOCK(source.cs_wallet);
+        source.SetWalletFlag(
+            WALLET_FLAG_DESCRIPTORS | WALLET_FLAG_BLANK_WALLET);
+        BOOST_REQUIRE(source.InitializeMercaturaPQWallet());
+    }
+
+    const auto seed = source.ExportMercaturaPQSeed();
+    BOOST_REQUIRE(seed);
+
+    const auto destination = source.GetNewPQGroupDestination("group");
+    BOOST_REQUIRE(destination);
+
+    const auto portable = source.ExportMercaWeaveRecords();
+    BOOST_REQUIRE(portable);
+
+    const auto script = GetScriptForDestination(*destination);
+    const auto funded = Fund(script, 7 * COIN);
+
+    const auto genesis = Params().GetConsensus().hashGenesisBlock;
+    const int height = chain.getHeight().value();
+    const auto tip = chain.getBlockHash(height);
+
+    const auto path = m_path_root / "group-encrypted-portable-target";
+    auto db = std::make_unique<FaultDatabase>(open(path));
+    auto& fault = db->fault;
+
+    auto target = std::make_unique<CWallet>(
+        &chain, "group-encrypted-portable-target", std::move(db));
+
+    {
+        LOCK(target->cs_wallet);
+        target->SetWalletFlag(
+            WALLET_FLAG_DESCRIPTORS | WALLET_FLAG_BLANK_WALLET);
+        target->SetLastBlockProcessed(height, tip);
+        BOOST_REQUIRE(target->RestoreMercaturaPQSeed(*seed));
+    }
+
+    {
+        WalletRescanReserver reserver(*target);
+        BOOST_REQUIRE(reserver.reserve());
+
+        const auto result = target->ScanForWalletTransactions(
+            genesis, 0, std::nullopt, reserver,
+            true, false, false, true);
+
+        BOOST_REQUIRE(result.status == CWallet::ScanResult::SUCCESS);
+
+        BOOST_REQUIRE(target->CompleteMercaturaPQRecovery(
+            genesis, 0, result, reserver));
+    }
+
+    const SecureString pass{"disposable-group-atomicity"};
+    BOOST_REQUIRE(target->EncryptWallet(pass));
+    BOOST_REQUIRE(target->Unlock(pass));
+
+    auto logical_records = [&]() {
+        MockableData records;
+        auto batch = target->GetDatabase().MakeBatch();
+        auto cursor = batch->GetNewCursor();
+        DataStream key, value;
+
+        while (cursor->Next(key, value) ==
+                DatabaseCursor::Status::MORE) {
+            records.emplace(
+                SerializeData{key.begin(), key.end()},
+                SerializeData{value.begin(), value.end()});
+            key.clear();
+            value.clear();
+        }
+
+        return records;
+    };
+
+    const auto before = logical_records();
+
+    const std::vector<std::string> write_faults{
+        DBKeys::PQGROUP_REQUIRED,
+        DBKeys::PQGROUP_RECORDS,
+        DBKeys::PQGROUP_MONITORING,
+        "mercaturapqgroupcatchup",
+        DBKeys::MERCATURA_PQ_KEY_LOCATOR,
+        DBKeys::MERCATURA_PQ_STATE,
+        DBKeys::FLAGS,
+    };
+
+    auto unchanged = [&]() {
+        LOCK(target->cs_wallet);
+        BOOST_CHECK(!target->PQRecoveryPending());
+        BOOST_CHECK(!target->IsWalletFlagSet(WALLET_FLAG_MERCAWEAVE));
+        BOOST_CHECK(!target->IsMine(script));
+        BOOST_CHECK(logical_records() == before);
+    };
+
+    for (const bool throws : {false, true}) {
+        for (const auto& record : write_faults) {
+            fault.record = record;
+            fault.throws = throws;
+            fault.hits = 0;
+
+            if (throws) {
+                BOOST_CHECK_THROW(
+                    target->ImportMercaWeaveRecords(*portable),
+                    std::runtime_error);
+            } else {
+                BOOST_CHECK(!target->ImportMercaWeaveRecords(*portable));
+            }
+
+            BOOST_CHECK_EQUAL(fault.hits, 1U);
+            unchanged();
+        }
+
+        fault.commit = true;
+        fault.throws = throws;
+        fault.hits = 0;
+
+        if (throws) {
+            BOOST_CHECK_THROW(
+                target->ImportMercaWeaveRecords(*portable),
+                std::runtime_error);
+        } else {
+            BOOST_CHECK(!target->ImportMercaWeaveRecords(*portable));
+        }
+
+        BOOST_CHECK_EQUAL(fault.hits, 1U);
+        unchanged();
+    }
+
+    fault.throws = false;
+
+    {
+        WalletRescanReserver active(*target);
+        BOOST_REQUIRE(active.reserve());
+        BOOST_CHECK(!target->ImportMercaWeaveRecords(*portable));
+    }
+
+    unchanged();
+
+    BOOST_REQUIRE(target->ImportMercaWeaveRecords(*portable));
+
+    {
+        LOCK(target->cs_wallet);
+        BOOST_CHECK(target->IsMine(script));
+        BOOST_CHECK(target->PQRecoveryPending());
+        BOOST_CHECK(target->PQGroupCatchupPending());
+    }
+
+    {
+        WalletRescanReserver reserver(*target);
+        BOOST_REQUIRE(reserver.reserve());
+
+        const auto result = target->ScanForWalletTransactions(
+            genesis, 0, std::nullopt, reserver,
+            true, false, false, true);
+
+        BOOST_REQUIRE(result.status == CWallet::ScanResult::SUCCESS);
+
+        // The grouped cursor must commit atomically with the
+        // native recovery completion flag.
+        fault.record = "mercaturapqgroupcatchup";
+        fault.hits = 0;
+
+        BOOST_CHECK(!target->CompleteMercaturaPQRecovery(
+            genesis, 0, result, reserver));
+
+        BOOST_CHECK_EQUAL(fault.hits, 1U);
+        BOOST_CHECK(target->PQRecoveryPending());
+        BOOST_CHECK(target->PQGroupCatchupPending());
+
+        BOOST_REQUIRE(target->CompleteMercaturaPQRecovery(
+            genesis, 0, result, reserver));
+    }
+
+    BOOST_CHECK(!target->PQRecoveryPending());
+    BOOST_CHECK(!target->PQGroupCatchupPending());
+
+    {
+        LOCK(target->cs_wallet);
+        BOOST_CHECK(target->mapWallet.contains(funded.vtx[0]->GetHash()));
+    }
+
+    const auto exported = target->ExportMercaWeaveRecords();
+    BOOST_REQUIRE(exported);
+    BOOST_CHECK(*exported == *portable);
+
+    target.reset();
+
+    CWallet reloaded(&chain, "group-encrypted-portable-reloaded", open(path));
+
+    bilingual_str error;
+    std::vector<bilingual_str> warnings;
+
+    BOOST_REQUIRE_MESSAGE(
+        reloaded.PopulateWalletFromDB(error, warnings) ==
+            DBErrors::LOAD_OK, error.original);
+
+    {
+        LOCK(reloaded.cs_wallet);
+        BOOST_CHECK(reloaded.IsMine(script));
+        BOOST_CHECK(!reloaded.PQRecoveryPending());
+        BOOST_CHECK(reloaded.mapWallet.contains(funded.vtx[0]->GetHash()));
+    }
+
+    BOOST_REQUIRE(reloaded.Unlock(pass));
+
+    const auto roundtrip = reloaded.ExportMercaWeaveRecords();
+    BOOST_REQUIRE(roundtrip);
+    BOOST_CHECK(*roundtrip == *portable);
+}
+
 BOOST_AUTO_TEST_CASE(native_portable_recovery_completion)
 {
     PausedChain chain{*m_node.chain};

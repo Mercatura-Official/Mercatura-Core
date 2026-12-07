@@ -677,6 +677,14 @@ public:
 
 
 
+    /** Export authenticated grouped recovery metadata. */
+    [[nodiscard]] std::optional<std::vector<unsigned char>>
+    ExportMercaWeaveRecords() const;
+
+    /** Restore or extend records using the matching native master seed. */
+    [[nodiscard]] util::Result<void> ImportMercaWeaveRecords(
+        std::span<const unsigned char> record);
+
     bool LoadPQGroupRecords(const PQGroupRecords&, bool defer_authentication = false) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool LoadPQGroupMonitoring(const PQGroupMonitoring&) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool MercaWeaveAvailable() const;

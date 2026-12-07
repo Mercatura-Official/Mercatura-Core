@@ -6,6 +6,7 @@
 
 #include <crypto/common.h>
 #include <crypto/hmac_sha3_384.h>
+#include <streams.h>
 
 #include <algorithm>
 #include <utility>
@@ -255,6 +256,104 @@ std::optional<DecodedPrivateKey> DecodePrivateKey(
     decoded.seed.assign(seed.begin(), seed.end());
 
     return std::optional<DecodedPrivateKey>{std::move(decoded)};
+}
+
+
+std::optional<std::vector<unsigned char>> EncodeGroupRecords(
+    const PQGroupRecords& records)
+{
+    if (records.issued.empty() || !records.StructurallyValid()) {
+        return std::nullopt;
+    }
+
+    DataStream payload;
+    payload << records;
+
+    const std::size_t count_size =
+        records.issued.size() < 253 ? 1 : 3;
+
+    const std::size_t expected_size =
+        GROUP_COUNT_OFFSET + count_size +
+        records.issued.size() * GROUP_ENTRY_SIZE + MAC_SIZE;
+
+    if (payload.size() + GROUP_HEADER_SIZE != expected_size ||
+        expected_size > GROUP_MAX_RECORD_SIZE) {
+        return std::nullopt;
+    }
+
+    std::vector<unsigned char> result(expected_size);
+
+    std::copy(GROUP_MAGIC.begin(), GROUP_MAGIC.end(), result.begin());
+
+    WriteLE32(result.data() + GROUP_MAGIC.size(), FORMAT_VERSION);
+
+    std::transform(payload.begin(), payload.end(),
+        result.begin() + GROUP_HEADER_SIZE,
+        [](std::byte value) {
+            return std::to_integer<unsigned char>(value);
+        });
+
+    return result;
+}
+
+std::optional<PQGroupRecords> DecodeGroupRecords(
+    std::span<const unsigned char> record,
+    const GenesisBytes& expected_genesis)
+{
+    if (record.size() < GROUP_MIN_RECORD_SIZE ||
+        record.size() > GROUP_MAX_RECORD_SIZE ||
+        !std::equal(GROUP_MAGIC.begin(), GROUP_MAGIC.end(),
+                    record.begin()) ||
+        ReadLE32(record.data() + GROUP_MAGIC.size()) !=
+            FORMAT_VERSION) {
+        return std::nullopt;
+    }
+
+    if (ReadLE32(record.data() + 12) != 1 ||
+        ReadLE32(record.data() + 16) != 1 ||
+        !std::equal(expected_genesis.begin(), expected_genesis.end(),
+                    record.begin() + 20)) {
+        return std::nullopt;
+    }
+
+    // Validate the canonical count and exact byte length before
+    // allocating or deserializing the issued-record vector.
+    std::size_t count = record[GROUP_COUNT_OFFSET];
+    std::size_t count_size{1};
+
+    if (count == 253) {
+        count = ReadLE16(record.data() + GROUP_COUNT_OFFSET + 1);
+        count_size = 3;
+        if (count < 253) return std::nullopt;
+    } else if (count > 253) {
+        return std::nullopt;
+    }
+
+    if (count == 0 ||
+        count > PQGroupRecords::MAX_RECORDS ||
+        record.size() != GROUP_COUNT_OFFSET + count_size +
+            count * GROUP_ENTRY_SIZE + MAC_SIZE) {
+        return std::nullopt;
+    }
+
+    try {
+        SpanReader reader{
+            std::as_bytes(record.subspan(GROUP_HEADER_SIZE))};
+
+        PQGroupRecords decoded;
+        reader >> decoded;
+
+        if (!reader.empty() ||
+            decoded.genesis != expected_genesis ||
+            decoded.issued.size() != count ||
+            !decoded.StructurallyValid()) {
+            return std::nullopt;
+        }
+
+        return decoded;
+    } catch (const std::ios_base::failure&) {
+        return std::nullopt;
+    }
 }
 
 } // namespace wallet::pqportable
