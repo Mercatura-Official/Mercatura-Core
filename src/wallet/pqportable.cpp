@@ -1,0 +1,138 @@
+// Copyright (c) 2026 The Mercatura Core developers
+// Distributed under the MIT software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+
+#include <wallet/pqportable.h>
+
+#include <crypto/common.h>
+#include <crypto/hmac_sha3_384.h>
+
+#include <algorithm>
+#include <utility>
+
+namespace wallet::pqportable {
+namespace {
+
+SecureBytes ComputeSeedMAC(
+    std::span<const unsigned char, SEED_PAYLOAD_SIZE> payload)
+{
+    const auto seed = payload.subspan<SEED_SECRET_OFFSET, SEED_SIZE>();
+    const auto genesis = payload.subspan<SEED_GENESIS_OFFSET, GENESIS_SIZE>();
+
+    SecureBytes auth_key(MAC_SIZE);
+    SecureBytes mac(MAC_SIZE);
+
+    const std::span<const unsigned char> domain{
+        reinterpret_cast<const unsigned char*>(SEED_AUTH_DOMAIN.data()),
+        SEED_AUTH_DOMAIN.size()
+    };
+
+    CHMAC_SHA3_384(seed.data(), seed.size())
+        .Write(domain)
+        .Write(genesis)
+        .Finalize(auth_key);
+
+    CHMAC_SHA3_384(auth_key.data(), auth_key.size())
+        .Write(payload)
+        .Finalize(mac);
+
+    return mac;
+}
+
+/** Compare every MAC byte without an early mismatch return. */
+bool EqualMAC(
+    std::span<const unsigned char, MAC_SIZE> a,
+    std::span<const unsigned char, MAC_SIZE> b)
+{
+    unsigned int difference{0};
+
+    for (std::size_t i = 0; i < MAC_SIZE; ++i) {
+        difference |= static_cast<unsigned int>(a[i] ^ b[i]);
+    }
+
+    return difference == 0;
+}
+
+} // namespace
+
+SecureBytes EncodeSeed(
+    const SeedMetadata& metadata,
+    std::span<const unsigned char, SEED_SIZE> seed)
+{
+    SecureBytes record(SEED_RECORD_SIZE);
+
+    std::copy(SEED_MAGIC.begin(), SEED_MAGIC.end(),
+              record.begin() + SEED_MAGIC_OFFSET);
+
+    WriteLE32(record.data() + SEED_VERSION_OFFSET, FORMAT_VERSION);
+
+    std::copy(metadata.genesis.begin(), metadata.genesis.end(),
+              record.begin() + SEED_GENESIS_OFFSET);
+
+    WriteLE32(record.data() + SEED_SCHEME_OFFSET, SCHEME_VERSION);
+    WriteLE32(record.data() + SEED_DERIVATION_OFFSET, DERIVATION_VERSION);
+    WriteLE32(record.data() + SEED_ACCOUNT_OFFSET, metadata.account);
+    WriteLE32(record.data() + SEED_EXTERNAL_OFFSET, metadata.next_external);
+    WriteLE32(record.data() + SEED_INTERNAL_OFFSET, metadata.next_internal);
+
+    std::copy(seed.begin(), seed.end(),
+              record.begin() + SEED_SECRET_OFFSET);
+
+    const auto payload =
+        std::span<const unsigned char>{record}.first<SEED_PAYLOAD_SIZE>();
+
+    const auto mac = ComputeSeedMAC(payload);
+
+    std::copy(mac.begin(), mac.end(),
+              record.begin() + SEED_MAC_OFFSET);
+
+    return record;
+}
+
+std::optional<DecodedSeed> DecodeSeed(
+    std::span<const unsigned char> record,
+    const GenesisBytes& expected_genesis)
+{
+    if (record.size() != SEED_RECORD_SIZE) {
+        return std::nullopt;
+    }
+
+    if (!std::equal(SEED_MAGIC.begin(), SEED_MAGIC.end(),
+                    record.begin() + SEED_MAGIC_OFFSET)) {
+        return std::nullopt;
+    }
+
+    if (ReadLE32(record.data() + SEED_VERSION_OFFSET) != FORMAT_VERSION ||
+        ReadLE32(record.data() + SEED_SCHEME_OFFSET) != SCHEME_VERSION ||
+        ReadLE32(record.data() + SEED_DERIVATION_OFFSET) != DERIVATION_VERSION) {
+        return std::nullopt;
+    }
+
+    if (!std::equal(expected_genesis.begin(), expected_genesis.end(),
+                    record.begin() + SEED_GENESIS_OFFSET)) {
+        return std::nullopt;
+    }
+
+    const auto payload = record.first<SEED_PAYLOAD_SIZE>();
+    const auto supplied_mac = record.subspan<SEED_MAC_OFFSET, MAC_SIZE>();
+    const auto computed_mac = ComputeSeedMAC(payload);
+
+    if (!EqualMAC(supplied_mac,
+                  std::span<const unsigned char>{computed_mac}.first<MAC_SIZE>())) {
+        return std::nullopt;
+    }
+
+    DecodedSeed decoded;
+
+    decoded.metadata.genesis = expected_genesis;
+    decoded.metadata.account = ReadLE32(record.data() + SEED_ACCOUNT_OFFSET);
+    decoded.metadata.next_external = ReadLE32(record.data() + SEED_EXTERNAL_OFFSET);
+    decoded.metadata.next_internal = ReadLE32(record.data() + SEED_INTERNAL_OFFSET);
+
+    const auto seed = record.subspan<SEED_SECRET_OFFSET, SEED_SIZE>();
+    decoded.seed.assign(seed.begin(), seed.end());
+
+    return std::optional<DecodedSeed>{std::move(decoded)};
+}
+
+} // namespace wallet::pqportable

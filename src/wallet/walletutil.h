@@ -61,6 +61,9 @@ enum WalletFlags : uint64_t {
     WALLET_FLAG_EXTERNAL_SIGNER = (1ULL << 35),
     //! Grouped key metadata requires a client that understands MercaWeave custody.
     WALLET_FLAG_MERCAWEAVE = (1ULL << 36),
+    //! Native PQ ownership has been restored but historical recovery
+    //! is incomplete. Older clients must not ignore this state.
+    WALLET_FLAG_PQ_RECOVERY_PENDING = (1ULL << 37),
 };
 
 //! Get the path of the wallet directory.

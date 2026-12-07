@@ -1380,7 +1380,9 @@ CWalletTx* CWallet::AddToWallet(CTransactionRef tx, const TxState& state, const 
 
     // Write to disk
     const bool replay = (m_pq_group_replaying && rescanning_old_block) || m_pq_group_replaying_mempool;
-    if (fInsertedNew || fUpdated || replay)
+    // Native recovery must rewrite existing records as well:
+    // an earlier failed write may have left a transaction in memory.
+    if (fInsertedNew || fUpdated || replay || PQRecoveryPending())
         if (!batch.WriteTx(wtx))
             return nullptr;
 
@@ -1651,9 +1653,12 @@ void CWallet::RecursiveUpdateTxState(WalletBatch* batch, const Txid& tx_hash, co
         CWalletTx& wtx = it->second;
 
         TxUpdate update_state = try_updating_state(wtx);
-        if (update_state != TxUpdate::UNCHANGED) {
+        if (update_state != TxUpdate::UNCHANGED ||
+            (batch && PQRecoveryPending())) {
             wtx.MarkDirty();
-            if (batch) batch->WriteTx(wtx);
+            if (batch && !batch->WriteTx(wtx) && PQRecoveryPending()) {
+                throw std::runtime_error("DB error persisting transaction state during native PQ recovery");
+            }
             // Iterate over all its outputs, and update those tx states as well (if applicable)
             for (unsigned int i = 0; i < wtx.tx->vout.size(); ++i) {
                 std::pair<TxSpends::const_iterator, TxSpends::const_iterator> range = mapTxSpends.equal_range(COutPoint(now, i));
@@ -2151,19 +2156,60 @@ int64_t CWallet::RescanFromTime(int64_t startTime, const WalletRescanReserver& r
  * the main chain after to the addition of any new keys you want to detect
  * transactions for.
  */
-CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_block, int start_height, std::optional<int> max_height, const WalletRescanReserver& reserver, bool fUpdate, const bool save_progress, const bool show_progress)
+CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_block, int start_height, std::optional<int> max_height, const WalletRescanReserver& reserver, bool fUpdate, const bool save_progress, const bool show_progress,
+    const bool complete_native_recovery)
 {
     constexpr auto INTERVAL_TIME{60s};
     auto current_time{reserver.now()};
     auto start_time{reserver.now()};
 
     assert(reserver.isReserved());
+    assert(&reserver.m_wallet == this);
+
+    reserver.m_native_recovery_scan.reset();
 
     uint256 block_hash = start_block;
     ScanResult result;
 
+    // Ordinary initialization and catch-up scans must remain
+    // possible while native historical recovery is pending.
+    // Only an explicitly requested recovery scan may establish
+    // evidence authorizing recovery completion.
+    const bool native_recovery = complete_native_recovery;
+    uint256 recovery_endpoint;
+    int recovery_height{-1};
+
+    if (native_recovery) {
+        LOCK(cs_wallet);
+
+        if (!PQRecoveryPending() ||
+            start_height != 0 ||
+            start_block != Params().GetConsensus().hashGenesisBlock ||
+            max_height.has_value() || !fUpdate) {
+            result.status = ScanResult::FAILURE;
+            result.last_failed_block = start_block;
+            return result;
+        }
+
+        recovery_endpoint = GetLastBlockHash();
+        recovery_height = GetLastBlockHeight();
+
+        for (auto& [txid, wtx] : mapWallet) {
+            wtx.updateState(chain());
+            RefreshMempoolStatus(wtx, chain());
+            wtx.MarkDirty();
+        }
+
+        RefreshAllTXOs();
+        MarkDirty();
+    }
+
     std::unique_ptr<FastWalletRescanFilter> fast_rescan_filter;
-    if (chain().hasBlockFilterIndex(BlockFilterType::BASIC)) fast_rescan_filter = std::make_unique<FastWalletRescanFilter>(*this);
+    // Portable native PQ recovery requires complete historical coverage.
+    // Do not skip blocks using descriptor-based filters during recovery.
+    if (!PQRecoveryPending() && chain().hasBlockFilterIndex(BlockFilterType::BASIC)) {
+        fast_rescan_filter = std::make_unique<FastWalletRescanFilter>(*this);
+    }
 
     WalletLogPrintf("Rescan started from block %s... (%s)\n", start_block.ToString(),
                     fast_rescan_filter ? "fast variant using block filters" : "slow variant inspecting all blocks");
@@ -2240,6 +2286,24 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
                     result.status = ScanResult::FAILURE;
                     break;
                 }
+                if (native_recovery) {
+                    uint256 expected_hash;
+
+                    if (!chain().findAncestorByHeight(
+                            recovery_endpoint, block_height,
+                            FoundBlock().hash(expected_hash)) ||
+                        expected_hash != block_hash ||
+                        block.GetHash() != block_hash ||
+                        (block_height > 0 &&
+                         (!result.last_scanned_height ||
+                          *result.last_scanned_height != block_height - 1 ||
+                          block.hashPrevBlock != result.last_scanned_block))) {
+                        result.last_failed_block = block_hash;
+                        result.status = ScanResult::FAILURE;
+                        break;
+                    }
+                }
+
                 for (size_t posInBlock = 0; posInBlock < block.vtx.size(); ++posInBlock) {
                     SyncTransaction(block.vtx[posInBlock], TxStateConfirmed{block_hash, block_height, static_cast<int>(posInBlock)}, fUpdate, /*rescanning_old_block=*/true);
                 }
@@ -2253,11 +2317,17 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
                     batch.WriteBestBlock(loc);
                 }
             } else {
-                // could not scan block, keep scanning but record this block as the most recent failure
+                // Native recovery cannot tolerate historical gaps.
                 result.last_failed_block = block_hash;
                 result.status = ScanResult::FAILURE;
+                if (native_recovery) break;
             }
         }
+
+        if (native_recovery && block_height >= recovery_height) {
+            break;
+        }
+
         if (max_height && block_height >= *max_height) {
             break;
         }
@@ -2271,8 +2341,12 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
 
         {
             if (!next_block) {
-                // break successfully when rescan has reached the tip, or
-                // previous block is no longer on the chain due to a reorg
+                // Native recovery must not report successful traversal
+                // when the expected next block is unavailable.
+                if (PQRecoveryPending()) {
+                    result.last_failed_block = block_hash;
+                    result.status = ScanResult::FAILURE;
+                }
                 break;
             }
 
@@ -2290,21 +2364,179 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
             }
         }
     }
-    if (!max_height) {
+    if (native_recovery &&
+        (!result.last_scanned_height ||
+         *result.last_scanned_height != recovery_height ||
+         result.last_scanned_block != recovery_endpoint)) {
+        result.status = ScanResult::FAILURE;
+    }
+
+    if (!max_height && !native_recovery) {
         WalletLogPrintf("Scanning current mempool transactions.\n");
         WITH_LOCK(cs_wallet, chain().requestMempoolTransactions(*this));
     }
     if (show_progress) ShowProgress(strprintf("[%s] %s", DisplayName(), _("Rescanning…")), 100); // hide progress dialog in GUI
-    if (block_height && fAbortRescan) {
+    if ((block_height || PQRecoveryPending()) && fAbortRescan) {
         WalletLogPrintf("Rescan aborted at block %d. Progress=%f\n", block_height, progress_current);
         result.status = ScanResult::USER_ABORT;
-    } else if (block_height && chain().shutdownRequested()) {
+    } else if ((block_height || PQRecoveryPending()) && chain().shutdownRequested()) {
         WalletLogPrintf("Rescan interrupted by shutdown request at block %d. Progress=%f\n", block_height, progress_current);
         result.status = ScanResult::USER_ABORT;
     } else {
         WalletLogPrintf("Rescan completed in %15dms\n", Ticks<std::chrono::milliseconds>(reserver.now() - start_time));
     }
+    if (native_recovery &&
+        result.status == ScanResult::SUCCESS &&
+        result.last_scanned_height &&
+        *result.last_scanned_height == recovery_height &&
+        result.last_scanned_block == recovery_endpoint &&
+        result.last_failed_block.IsNull() &&
+        !fAbortRescan &&
+        !chain().shutdownRequested()) {
+        reserver.m_native_recovery_scan = result;
+    }
+
     return result;
+}
+
+
+util::Result<void> CWallet::CompleteMercaturaPQRecovery(
+    const uint256& start_block,
+    int start_height,
+    const ScanResult& result,
+    const WalletRescanReserver& reserver)
+{
+    LOCK(cs_wallet);
+
+    if (!PQRecoveryPending()) {
+        return util::Error{Untranslated("No native PQ recovery is pending.")};
+    }
+
+    if (!reserver.isReserved() ||
+        &reserver.m_wallet != this ||
+        !reserver.m_native_recovery_scan ||
+        reserver.m_native_recovery_scan->status != ScanResult::SUCCESS ||
+        reserver.m_native_recovery_scan->last_scanned_block != result.last_scanned_block ||
+        reserver.m_native_recovery_scan->last_scanned_height != result.last_scanned_height ||
+        reserver.m_native_recovery_scan->last_failed_block != result.last_failed_block ||
+        start_height != 0 ||
+        start_block != Params().GetConsensus().hashGenesisBlock ||
+        result.status != ScanResult::SUCCESS ||
+        !result.last_scanned_height ||
+        !result.last_failed_block.IsNull() ||
+        fAbortRescan ||
+        chain().shutdownRequested()) {
+        return util::Error{Untranslated("Native PQ historical recovery is incomplete.")};
+    }
+
+    const auto endpoint_is_current = [&]() {
+        bool active{false};
+        bool next_active{false};
+        int height{-1};
+
+        return result.last_scanned_block == GetLastBlockHash() &&
+            *result.last_scanned_height == GetLastBlockHeight() &&
+            chain().findBlock(result.last_scanned_block,
+                FoundBlock().height(height).inActiveChain(active)
+                    .nextBlock(FoundBlock().inActiveChain(next_active))) &&
+            active &&
+            !next_active &&
+            height == *result.last_scanned_height;
+    };
+
+    if (!endpoint_is_current()) {
+        return util::Error{Untranslated("Chain changed during native PQ recovery; retry the full rescan.")};
+    }
+
+    // Reconcile transaction states before persisting recovery.
+    for (auto& entry : mapWallet) {
+        auto& wtx = entry.second;
+        wtx.updateState(chain());
+        RefreshMempoolStatus(wtx, chain());
+        wtx.MarkDirty();
+    }
+
+    // Reconcile disconnected coinbase transactions and descendants,
+    // including roots already marked inactive during wallet loading.
+    for (auto& [txid, wtx] : mapWallet) {
+        if (!wtx.IsCoinBase() || !wtx.isInactive()) continue;
+
+        RecursiveUpdateTxState(/*batch=*/nullptr, txid,
+            [](CWalletTx& descendant) {
+                if (descendant.isConfirmed() ||
+                    descendant.InMempool() ||
+                    descendant.isBlockConflicted()) {
+                    return TxUpdate::UNCHANGED;
+                }
+
+                descendant.m_state =
+                    TxStateInactive{/*abandoned=*/true};
+
+                // Continue through already-abandoned descendants.
+                return TxUpdate::CHANGED;
+            });
+    }
+
+    // Rebuild transient mempool conflict information.
+    for (auto& [txid, wtx] : mapWallet) {
+        wtx.mempool_conflicts.clear();
+        wtx.truc_child_in_mempool.reset();
+        wtx.MarkDirty();
+    }
+
+    // Include transactions received while historical recovery was running.
+    chain().requestMempoolTransactions(*this);
+
+    RefreshAllTXOs();
+    MarkDirty();
+
+    if (!endpoint_is_current() ||
+        fAbortRescan ||
+        chain().shutdownRequested()) {
+        return util::Error{Untranslated("Chain changed during native PQ recovery reconciliation.")};
+    }
+
+    const uint64_t flags =
+        GetWalletFlags() & ~WALLET_FLAG_PQ_RECOVERY_PENDING;
+
+    WalletBatch batch{GetDatabase()};
+
+    if (!batch.TxnBegin()) {
+        return util::Error{Untranslated("Could not begin native PQ recovery completion.")};
+    }
+
+    const auto abort = [&]() -> util::Result<void> {
+        batch.TxnAbort();
+        return util::Error{Untranslated("Could not persist native PQ recovery completion.")};
+    };
+
+    for (const auto& [txid, wtx] : mapWallet) {
+        if (!batch.WriteTx(wtx)) return abort();
+    }
+
+    if (fAbortRescan || chain().shutdownRequested()) return abort();
+
+    if (!endpoint_is_current()) return abort();
+
+    CBlockLocator locator;
+
+    if (!chain().findBlock(result.last_scanned_block,
+                           FoundBlock().locator(locator)) ||
+        locator.IsNull() ||
+        !endpoint_is_current() ||
+        !batch.WriteBestBlock(locator) ||
+        !batch.WriteWalletFlags(flags) ||
+        !batch.TxnCommit()) {
+        return abort();
+    }
+
+    m_wallet_flags = flags;
+    reserver.m_native_recovery_scan.reset();
+
+    MarkDirty();
+    NotifyOwnershipChanged();
+
+    return {};
 }
 
 bool CWallet::SubmitTxMemoryPoolAndRelay(CWalletTx& wtx,
@@ -2312,6 +2544,12 @@ bool CWallet::SubmitTxMemoryPoolAndRelay(CWalletTx& wtx,
                                          node::TxBroadcast broadcast_method) const
 {
     AssertLockHeld(cs_wallet);
+
+    if (PQRecoveryPending()) {
+        err_string = "Native PQ historical recovery is incomplete";
+        return false;
+    }
+
     if (m_group_execution) {
         err_string = "Isolated grouped wallet fixtures cannot submit or broadcast";
         return false;
@@ -2856,6 +3094,10 @@ bool CWallet::SignTransaction(CMutableTransaction& tx) const
 bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint, Coin>& coins, int sighash, std::map<int, bilingual_str>& input_errors) const
 {
     AssertLockHeld(cs_wallet);
+    if (PQRecoveryPending()) {
+        input_errors[0] = _("Native PQ historical recovery is incomplete. Complete a full blockchain rescan before signing.");
+        return false;
+    }
     for (const auto& output : tx.vout) {
         if (IsDisabledClassicalOutput(output.scriptPubKey)) {
             input_errors[0] = _("Recipient or change output uses disabled classical signature authorization");
@@ -3174,6 +3416,9 @@ std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bo
     if (n_signed) *n_signed = 0;
     {
         LOCK(cs_wallet);
+        if (sign && PQRecoveryPending()) {
+            return PSBTError::UNSUPPORTED;
+        }
         if (psbtx.tx) {
             for (const auto& output : psbtx.tx->vout) {
                 if (sign && IsDisabledClassicalOutput(output.scriptPubKey)) return PSBTError::UNSUPPORTED;
@@ -3202,6 +3447,9 @@ std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bo
         *n_signed = 0;
     }
     LOCK(cs_wallet);
+    if (sign && PQRecoveryPending()) {
+        return PSBTError::UNSUPPORTED;
+    }
     // Get all of the previous transactions
     for (unsigned int i = 0; i < psbtx.tx->vin.size(); ++i) {
         const CTxIn& txin = psbtx.tx->vin[i];
@@ -3822,6 +4070,15 @@ CWallet::GetNewMercaturaPQDestination(
     bool internal)
 {
     LOCK(cs_wallet);
+
+    if (PQRecoveryPending() && IsScanning()) {
+        return util::Error{
+            Untranslated("Cannot issue native PQ addresses during historical recovery.")};
+    }
+
+
+
+
 
     if (!m_mercatura_pq_state.has_value()) {
         return util::Error{
@@ -5436,6 +5693,398 @@ bool CWallet::WithMercaturaPQMasterSeed(
     }
 
     return cb(m_mercatura_pq_master_seed);
+}
+
+std::optional<pqportable::SecureBytes>
+CWallet::ExportMercaturaPQSeed() const
+{
+    LOCK(cs_wallet);
+
+    if (!m_mercatura_pq_state.has_value() ||
+        !m_mercatura_pq_state->IsSupported() ||
+        IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) ||
+        IsWalletFlagSet(WALLET_FLAG_EXTERNAL_SIGNER) ||
+        IsLocked()) {
+        return std::nullopt;
+    }
+
+    pqportable::SeedMetadata metadata;
+
+    const auto& genesis = Params().GetConsensus().hashGenesisBlock;
+
+    std::copy(genesis.begin(), genesis.end(),
+              metadata.genesis.begin());
+
+    metadata.account = m_mercatura_pq_state->account;
+    metadata.next_external =
+        m_mercatura_pq_state->next_external_index;
+    metadata.next_internal =
+        m_mercatura_pq_state->next_internal_index;
+
+    std::optional<pqportable::SecureBytes> result;
+
+    const bool exported = WithMercaturaPQMasterSeed(
+        [&](const CKeyingMaterial& seed) {
+            if (seed.size() != pqportable::SEED_SIZE) {
+                return false;
+            }
+
+            result.emplace(pqportable::EncodeSeed(
+                metadata,
+                std::span<const unsigned char>{seed}
+                    .first<pqportable::SEED_SIZE>()));
+
+            return true;
+        });
+
+    if (!exported) {
+        return std::nullopt;
+    }
+
+    return result;
+}
+
+
+util::Result<void> CWallet::ExtendMercaturaPQRecoveryRange(
+    uint32_t external_count,
+    uint32_t internal_count)
+{
+    LOCK(cs_wallet);
+
+    WalletRescanReserver extension_reservation(*this);
+    if (!extension_reservation.reserve()) {
+        return util::Error{
+            Untranslated("Cannot extend native PQ recovery during a rescan.")};
+    }
+
+    if (!m_mercatura_pq_state.has_value() ||
+        !m_mercatura_pq_state->IsSupported() ||
+        IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) ||
+        IsWalletFlagSet(WALLET_FLAG_EXTERNAL_SIGNER) ||
+        IsWalletFlagSet(WALLET_FLAG_MERCAWEAVE)) {
+        return util::Error{
+            Untranslated("Native PQ recovery range extension is unavailable.")};
+    }
+
+    if (IsLocked() ||
+        m_mercatura_pq_master_seed.size() != MERCATURA_PQ_MASTER_SEED_SIZE) {
+        return util::Error{
+            Untranslated("Wallet must be unlocked for native PQ range extension.")};
+    }
+
+    const auto previous = *m_mercatura_pq_state;
+
+    if (external_count < previous.next_external_index ||
+        internal_count < previous.next_internal_index) {
+        return util::Error{
+            Untranslated("Native PQ recovery ranges cannot decrease.")};
+    }
+
+    if (external_count == previous.next_external_index &&
+        internal_count == previous.next_internal_index) {
+        return {};
+    }
+
+    static constexpr uint64_t MAX_RESTORE_ADDRESSES{100000};
+
+    if (uint64_t{external_count} + uint64_t{internal_count} >
+        MAX_RESTORE_ADDRESSES) {
+        return util::Error{
+            Untranslated("Native PQ recovery range exceeds the restoration limit.")};
+    }
+
+    auto state = previous;
+    state.next_external_index = external_count;
+    state.next_internal_index = internal_count;
+
+    const auto& genesis = Params().GetConsensus().hashGenesisBlock;
+
+    const std::span<const unsigned char,
+                    MERCATURA_PQ_MASTER_SEED_SIZE> master{
+        m_mercatura_pq_master_seed.data(),
+        MERCATURA_PQ_MASTER_SEED_SIZE};
+
+    auto locators = m_mercatura_pq_key_locators;
+
+    for (uint8_t branch = 0; branch < 2; ++branch) {
+        const uint32_t count = branch == 0
+            ? state.next_external_index
+            : state.next_internal_index;
+
+        const uint32_t first = branch == 0
+            ? previous.next_external_index
+            : previous.next_internal_index;
+
+        for (uint32_t index = first; index < count; ++index) {
+            auto child = DeriveMercaturaPQChildSeed(
+                master, genesis, state.account, branch, index);
+
+            if (!child) {
+                return util::Error{
+                    Untranslated("Native PQ recovery derivation failed.")};
+            }
+
+            struct ChildCleanser {
+                decltype(child)& value;
+                ~ChildCleanser()
+                {
+                    memory_cleanse(value->data(), value->size());
+                }
+            } child_cleanser{child};
+
+            std::array<uint8_t,
+                MERCATURA_MLDSA65_PUBLIC_KEY_SIZE> public_key{};
+
+            pqportable::SecureBytes secret_key(
+                MERCATURA_MLDSA65_SECRET_KEY_SIZE);
+
+            if (mercatura_mldsa65_keypair_from_seed(
+                    public_key.data(), public_key.size(),
+                    secret_key.data(), secret_key.size(),
+                    child->data(), child->size()) != 1) {
+                return util::Error{
+                    Untranslated("Native PQ recovery key generation failed.")};
+            }
+
+            MercaturaPQKeyCommitment commitment{};
+
+            if (!ComputeMercaturaPQKeyCommitmentV1(
+                    commitment, public_key)) {
+                return util::Error{
+                    Untranslated("Native PQ recovery commitment failed.")};
+            }
+
+            const MercaturaPQKeyLocator locator{
+                state.account, branch, index};
+
+            if (!locators.emplace(commitment, locator).second) {
+                return util::Error{
+                    Untranslated("Duplicate native PQ recovery commitment.")};
+            }
+        }
+    }
+
+
+    const uint64_t flags =
+        GetWalletFlags() | WALLET_FLAG_PQ_RECOVERY_PENDING;
+
+    WalletBatch batch{GetDatabase()};
+
+    if (!batch.TxnBegin()) {
+        return util::Error{
+            Untranslated("Could not begin native PQ range extension.")};
+    }
+
+    const auto abort = [&]() -> util::Result<void> {
+        batch.TxnAbort();
+        return util::Error{
+            Untranslated("Could not persist native PQ range extension.")};
+    };
+
+    for (const auto& [commitment, locator] : locators) {
+        if (m_mercatura_pq_key_locators.contains(commitment)) continue;
+
+        if (!batch.WriteMercaturaPQKeyLocator(commitment, locator)) {
+            return abort();
+        }
+    }
+
+    if (!batch.WriteMercaturaPQState(state) ||
+        !batch.WriteWalletFlags(flags) ||
+        !batch.TxnCommit()) {
+        return abort();
+    }
+
+    m_mercatura_pq_state = state;
+    m_mercatura_pq_key_locators.swap(locators);
+    m_wallet_flags = flags;
+
+    MarkDirty();
+    NotifyOwnershipChanged();
+
+    return {};
+}
+
+util::Result<void> CWallet::RestoreMercaturaPQSeed(
+    std::span<const unsigned char> record)
+{
+    LOCK(cs_wallet);
+
+    WalletRescanReserver restore_reservation(*this);
+    if (!restore_reservation.reserve()) {
+        return util::Error{
+            Untranslated("Cannot restore native PQ seed during a wallet rescan.")};
+    }
+
+    if (!IsWalletFlagSet(WALLET_FLAG_BLANK_WALLET) ||
+        IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) ||
+        IsWalletFlagSet(WALLET_FLAG_EXTERNAL_SIGNER) ||
+        IsWalletFlagSet(WALLET_FLAG_MERCAWEAVE) ||
+        PQRecoveryPending() ||
+        m_mercatura_pq_state.has_value() ||
+        !m_mercatura_pq_master_seed.empty() ||
+        m_mercatura_pq_crypted_seed.IsStructurallyValid() ||
+        !m_mercatura_pq_key_locators.empty() ||
+        !m_spk_managers.empty() ||
+        !mapWallet.empty()) {
+        return util::Error{
+            Untranslated("Native PQ restoration requires an empty blank wallet.")};
+    }
+
+    if (IsLocked()) {
+        return util::Error{
+            Untranslated("Wallet must be unlocked for native PQ restoration.")};
+    }
+
+    const auto& genesis = Params().GetConsensus().hashGenesisBlock;
+    pqportable::GenesisBytes genesis_bytes{};
+    std::copy(genesis.begin(), genesis.end(), genesis_bytes.begin());
+
+    auto decoded = pqportable::DecodeSeed(record, genesis_bytes);
+    if (!decoded) {
+        return util::Error{
+            Untranslated("Invalid native PQ seed recovery record.")};
+    }
+
+    static constexpr uint64_t MAX_RESTORE_ADDRESSES{100000};
+
+    const uint64_t total =
+        uint64_t{decoded->metadata.next_external} +
+        uint64_t{decoded->metadata.next_internal};
+
+    if (total > MAX_RESTORE_ADDRESSES) {
+        return util::Error{
+            Untranslated("Native PQ recovery range exceeds the restoration limit.")};
+    }
+
+    MercaturaPQWalletState state;
+    state.account = decoded->metadata.account;
+    state.next_external_index = decoded->metadata.next_external;
+    state.next_internal_index = decoded->metadata.next_internal;
+
+    CKeyingMaterial master_seed = std::move(decoded->seed);
+
+    const std::span<const unsigned char,
+                    MERCATURA_PQ_MASTER_SEED_SIZE> master{
+        master_seed.data(), MERCATURA_PQ_MASTER_SEED_SIZE};
+
+    decltype(m_mercatura_pq_key_locators) locators;
+
+    for (uint8_t branch = 0; branch < 2; ++branch) {
+        const uint32_t count = branch == 0
+            ? state.next_external_index
+            : state.next_internal_index;
+
+        for (uint32_t index = 0; index < count; ++index) {
+            auto child = DeriveMercaturaPQChildSeed(
+                master, genesis, state.account, branch, index);
+
+            if (!child) {
+                return util::Error{
+                    Untranslated("Native PQ recovery derivation failed.")};
+            }
+
+            struct ChildCleanser {
+                decltype(child)& value;
+                ~ChildCleanser()
+                {
+                    memory_cleanse(value->data(), value->size());
+                }
+            } child_cleanser{child};
+
+            std::array<uint8_t,
+                MERCATURA_MLDSA65_PUBLIC_KEY_SIZE> public_key{};
+
+            pqportable::SecureBytes secret_key(
+                MERCATURA_MLDSA65_SECRET_KEY_SIZE);
+
+            if (mercatura_mldsa65_keypair_from_seed(
+                    public_key.data(), public_key.size(),
+                    secret_key.data(), secret_key.size(),
+                    child->data(), child->size()) != 1) {
+                return util::Error{
+                    Untranslated("Native PQ recovery key generation failed.")};
+            }
+
+            MercaturaPQKeyCommitment commitment{};
+
+            if (!ComputeMercaturaPQKeyCommitmentV1(
+                    commitment, public_key)) {
+                return util::Error{
+                    Untranslated("Native PQ recovery commitment failed.")};
+            }
+
+            const MercaturaPQKeyLocator locator{
+                state.account, branch, index};
+
+            if (!locators.emplace(commitment, locator).second) {
+                return util::Error{
+                    Untranslated("Duplicate native PQ recovery commitment.")};
+            }
+        }
+    }
+
+    const bool encrypted = HasEncryptionKeys();
+    MercaturaPQCryptedSeed crypted_seed;
+
+    if (encrypted &&
+        !EncryptMercaturaPQMasterSeedV1(
+            vMasterKey, master_seed, crypted_seed)) {
+        return util::Error{
+            Untranslated("Native PQ recovery seed encryption failed.")};
+    }
+
+    const uint64_t flags =
+        (GetWalletFlags() & ~WALLET_FLAG_BLANK_WALLET) |
+        WALLET_FLAG_PQ_RECOVERY_PENDING;
+
+    WalletBatch batch{GetDatabase()};
+
+    if (!batch.TxnBegin()) {
+        return util::Error{
+            Untranslated("Could not begin native PQ restoration transaction.")};
+    }
+
+    const auto abort = [&]() -> util::Result<void> {
+        batch.TxnAbort();
+        return util::Error{
+            Untranslated("Could not persist native PQ restoration.")};
+    };
+
+    if (!batch.WriteMercaturaPQState(state)) {
+        return abort();
+    }
+
+    if (encrypted) {
+        if (!batch.WriteMercaturaPQCryptedSeed(crypted_seed)) {
+            return abort();
+        }
+    } else if (!batch.WriteMercaturaPQSeed(master_seed)) {
+        return abort();
+    }
+
+    for (const auto& [commitment, locator] : locators) {
+        if (!batch.WriteMercaturaPQKeyLocator(commitment, locator)) {
+            return abort();
+        }
+    }
+
+    if (!batch.WriteWalletFlags(flags) || !batch.TxnCommit()) {
+        return abort();
+    }
+
+    // Publish only after the complete database transaction commits.
+    m_mercatura_pq_state = state;
+    m_mercatura_pq_master_seed = std::move(master_seed);
+    m_mercatura_pq_key_locators.swap(locators);
+
+    if (encrypted) {
+        m_mercatura_pq_crypted_seed = std::move(crypted_seed);
+    }
+
+    m_wallet_flags = flags;
+
+    return {};
 }
 
 bool CWallet::HasEncryptionKeys() const

@@ -23,6 +23,7 @@ target_sources(test_bitcoin
     psbt_wallet_tests.cpp
     scriptpubkeyman_tests.cpp
     spend_tests.cpp
+    pqportable_tests.cpp
     wallet_crypto_tests.cpp
     wallet_rpc_tests.cpp
     wallet_tests.cpp

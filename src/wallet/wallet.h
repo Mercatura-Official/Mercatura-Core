@@ -31,6 +31,7 @@
 #include <util/time.h>
 #include <util/ui_change_type.h>
 #include <wallet/mercatura_pqwallet.h>
+#include <wallet/pqportable.h>
 #include <wallet/pqgroup_records.h>
 #include <wallet/crypter.h>
 #include <wallet/db.h>
@@ -159,7 +160,8 @@ static constexpr uint64_t KNOWN_WALLET_FLAGS =
     |   WALLET_FLAG_DISABLE_PRIVATE_KEYS
     |   WALLET_FLAG_DESCRIPTORS
     |   WALLET_FLAG_EXTERNAL_SIGNER
-    |   WALLET_FLAG_MERCAWEAVE;
+    |   WALLET_FLAG_MERCAWEAVE
+    |   WALLET_FLAG_PQ_RECOVERY_PENDING;
 
 static constexpr uint64_t MUTABLE_WALLET_FLAGS =
         WALLET_FLAG_AVOID_REUSE;
@@ -172,7 +174,8 @@ static const std::map<WalletFlags, std::string> WALLET_FLAG_TO_STRING{
     {WALLET_FLAG_DISABLE_PRIVATE_KEYS, "disable_private_keys"},
     {WALLET_FLAG_DESCRIPTORS, "descriptor_wallet"},
     {WALLET_FLAG_EXTERNAL_SIGNER, "external_signer"},
-    {WALLET_FLAG_MERCAWEAVE, "mercaweave"}
+    {WALLET_FLAG_MERCAWEAVE, "mercaweave"},
+    {WALLET_FLAG_PQ_RECOVERY_PENDING, "pq_recovery_pending"}
 };
 
 static const std::map<std::string, WalletFlags> STRING_TO_WALLET_FLAG{
@@ -623,6 +626,25 @@ public:
     bool WithMercaturaPQMasterSeed(
         std::function<bool(const CKeyingMaterial&)> cb) const;
 
+    /** Export a consistent native PQ seed recovery record.
+     *  An encrypted wallet must be unlocked.
+     *  The returned record contains plaintext secret material.
+     */
+    [[nodiscard]] std::optional<pqportable::SecureBytes>
+    ExportMercaturaPQSeed() const;
+
+    /** Restore native PQ ownership into an eligible blank wallet.
+     * Historical recovery remains pending after successful restoration.
+     */
+    [[nodiscard]] util::Result<void> ExtendMercaturaPQRecoveryRange(
+        uint32_t external_count,
+        uint32_t internal_count);
+
+    [[nodiscard]] util::Result<void> RestoreMercaturaPQSeed(
+        std::span<const unsigned char> record);
+
+
+
     bool LoadPQGroupRecords(const PQGroupRecords&, bool defer_authentication = false) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool LoadPQGroupMonitoring(const PQGroupMonitoring&) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool MercaWeaveAvailable() const;
@@ -631,6 +653,12 @@ public:
     std::optional<PQGroupRecord> GetPQGroupRecord(const CScript&) const;
     // Recorded public metadata only; never establishes ownership or solvability.
     bool IsPQGroupPending(const CScript&) const;
+    //! Historical native PQ recovery remains incomplete.
+    bool PQRecoveryPending() const
+    {
+        return IsWalletFlagSet(WALLET_FLAG_PQ_RECOVERY_PENDING);
+    }
+
     bool PQGroupAuthenticationPending() const;
     bool PQGroupCatchupPending() const;
     bool PQGroupUnlockFailed() const;
@@ -826,7 +854,14 @@ public:
         //! USER_ABORT.
         uint256 last_failed_block;
     };
-    ScanResult ScanForWalletTransactions(const uint256& start_block, int start_height, std::optional<int> max_height, const WalletRescanReserver& reserver, bool fUpdate, bool save_progress, bool show_progress = true);
+    ScanResult ScanForWalletTransactions(const uint256& start_block, int start_height, std::optional<int> max_height, const WalletRescanReserver& reserver, bool fUpdate, bool save_progress, bool show_progress = true,
+        bool complete_native_recovery = false);
+    [[nodiscard]] util::Result<void> CompleteMercaturaPQRecovery(
+        const uint256& start_block,
+        int start_height,
+        const ScanResult& result,
+        const WalletRescanReserver& reserver);
+
     void transactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason) override;
     /** Set the next time this wallet should resend transactions to 12-36 hours from now, ~1 day on average. */
     void SetNextResend() { m_next_resend = GetDefaultNextResend(); }
@@ -1278,6 +1313,11 @@ private:
     CWallet& m_wallet;
     bool m_could_reserve{false};
     NowFn m_now;
+
+    friend class CWallet;
+
+    // Only CWallet's historical scan may establish this evidence.
+    mutable std::optional<CWallet::ScanResult> m_native_recovery_scan;
 public:
     explicit WalletRescanReserver(CWallet& w) : m_wallet(w) {}
 

@@ -426,10 +426,12 @@ public:
     }
     WalletBalances getBalances() override
     {
+        LOCK(m_wallet->cs_wallet);
         const auto bal = GetBalance(*m_wallet);
         WalletBalances result;
         result.authentication_pending = m_wallet->PQGroupAuthenticationPending();
-        result.catchup_pending = m_wallet->PQGroupCatchupPending();
+        result.catchup_pending = m_wallet->PQRecoveryPending() ||
+                                 m_wallet->PQGroupCatchupPending();
         result.balance = bal.m_mine_trusted;
         result.unconfirmed_balance = bal.m_mine_untrusted_pending;
         result.immature_balance = bal.m_mine_immature;

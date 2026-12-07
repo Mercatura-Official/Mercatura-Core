@@ -25,12 +25,20 @@ bool IsWalletAccountingComplete(const CWallet& wallet)
     AssertLockHeld(wallet.cs_wallet);
     // Authentication establishes trusted ownership ranges, not discovery of
     // their history. Pending remains set across failed/interrupted catch-up.
-    return !wallet.PQGroupAuthenticationPending() && !wallet.PQGroupCatchupPending();
+    return !wallet.PQRecoveryPending() &&
+           !wallet.PQGroupAuthenticationPending() &&
+           !wallet.PQGroupCatchupPending();
 }
 
 void EnsureWalletAccountingComplete(const CWallet& wallet)
 {
     AssertLockHeld(wallet.cs_wallet);
+    if (wallet.PQRecoveryPending()) {
+        throw JSONRPCError(
+            RPC_WALLET_ERROR,
+            "Native PQ accounting incomplete: historical recovery pending; see getwalletinfo.");
+    }
+
     if (!IsWalletAccountingComplete(wallet)) {
         throw JSONRPCError(RPC_WALLET_ERROR, "MercaWeave accounting incomplete: authentication or historical catch-up pending; see getwalletinfo.");
     }

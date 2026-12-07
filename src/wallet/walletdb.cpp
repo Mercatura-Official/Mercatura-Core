@@ -264,8 +264,9 @@ bool WalletBatch::ReadPQGroupCatchup(CBlockLocator& locator)
 
 bool WalletBatch::WriteBestBlock(const CBlockLocator& locator)
 {
-    WriteIC(DBKeys::BESTBLOCK, CBlockLocator()); // Write empty block locator so versions that require a merkle branch automatically rescan
-    return WriteIC(DBKeys::BESTBLOCK_NOMERKLE, locator);
+    // Write an empty legacy locator so older versions automatically rescan.
+    return WriteIC(DBKeys::BESTBLOCK, CBlockLocator()) &&
+           WriteIC(DBKeys::BESTBLOCK_NOMERKLE, locator);
 }
 
 bool WalletBatch::ReadBestBlock(CBlockLocator& locator)

@@ -24,6 +24,7 @@
 #include <util/translation.h>
 #include <wallet/rpc/util.h>
 #include <wallet/wallet.h>
+#include <wallet/pqportable_file.h>
 
 #include <cstdint>
 #include <fstream>
@@ -577,6 +578,223 @@ RPCHelpMan listdescriptors()
 
     return response;
 },
+    };
+}
+
+
+RPCHelpMan exportpqseed()
+{
+    return RPCHelpMan{
+        "exportpqseed",
+        "\nExport the native Mercatura PQ master seed and "
+        "deterministic recovery metadata to a protected file.\n"
+        "WARNING: The exported file contains an UNENCRYPTED "
+        "master seed, even if the wallet is encrypted.\n"
+        "Anyone possessing this seed may control funds derived "
+        "from it. Store the file securely offline.\n"
+        "Existing files are never overwritten.\n"
+        "This export does not replace a complete wallet backup "
+        "and does not include independent imported keys or "
+        "MercaWeave recovery records.\n",
+        {
+            {"filename", RPCArg::Type::STR,
+                RPCArg::Optional::NO,
+                "Destination protected file path on the RPC server"},
+        },
+        RPCResult{
+            RPCResult::Type::OBJ, "", "",
+            {
+                {RPCResult::Type::BOOL, "exported",
+                    "Whether the export succeeded"},
+            }
+        },
+        RPCExamples{
+            HelpExampleCli("exportpqseed", "\"/secure/backup.pqseed\"")
+        },
+        [&](const RPCHelpMan& self,
+            const JSONRPCRequest& request) -> UniValue
+        {
+            const auto pwallet = GetWalletForJSONRPCRequest(request);
+            if (!pwallet) return UniValue::VNULL;
+
+    if (request.params[0].get_str().find('\0') != std::string::npos) {
+        throw JSONRPCError(
+            RPC_INVALID_PARAMETER,
+            "Portable recovery filename contains a NUL character.");
+    }
+
+            const auto record = [&]() {
+                LOCK(pwallet->cs_wallet);
+                EnsureWalletIsUnlocked(*pwallet);
+                return pwallet->ExportMercaturaPQSeed();
+            }();
+
+            if (!record) {
+                throw JSONRPCError(
+                    RPC_WALLET_ERROR,
+                    "Native PQ master seed export is unavailable.");
+            }
+
+            const auto result = pqportable::WriteProtectedFile(
+                fs::PathFromString(request.params[0].get_str()),
+                *record);
+
+            if (!result) {
+                throw JSONRPCError(
+                    RPC_WALLET_ERROR,
+                    util::ErrorString(result).original);
+            }
+
+            UniValue response(UniValue::VOBJ);
+            response.pushKV("exported", true);
+            return response;
+        },
+    };
+}
+
+RPCHelpMan importpqseed()
+{
+    return RPCHelpMan{
+        "importpqseed",
+        "\nRestore a native Mercatura PQ master seed and "
+        "deterministic recovery metadata from a protected file.\n"
+        "Requires an eligible blank wallet. Encrypted wallets "
+        "must be unlocked.\n"
+        "After import, run rescanblockchain without arguments "
+        "to complete historical recovery.\n"
+        "Spending remains disabled until recovery completes.\n"
+        "Addresses issued beyond the exported recovery ranges "
+        "require explicit range extension.\n",
+        {
+            {"filename", RPCArg::Type::STR,
+                RPCArg::Optional::NO,
+                "Protected seed file path on the RPC server"},
+        },
+        RPCResult{
+            RPCResult::Type::OBJ, "", "",
+            {
+                {RPCResult::Type::BOOL, "imported",
+                    "Whether the import succeeded"},
+                {RPCResult::Type::BOOL, "pq_recovery_pending",
+                    "Whether historical recovery remains pending"},
+            }
+        },
+        RPCExamples{
+            HelpExampleCli("importpqseed", "\"/secure/backup.pqseed\"")
+        },
+        [&](const RPCHelpMan& self,
+            const JSONRPCRequest& request) -> UniValue
+        {
+            const auto pwallet = GetWalletForJSONRPCRequest(request);
+            if (!pwallet) return UniValue::VNULL;
+
+    if (request.params[0].get_str().find('\0') != std::string::npos) {
+        throw JSONRPCError(
+            RPC_INVALID_PARAMETER,
+            "Portable recovery filename contains a NUL character.");
+    }
+
+            const auto record = pqportable::ReadProtectedFile(
+                fs::PathFromString(request.params[0].get_str()),
+                pqportable::SEED_RECORD_SIZE,
+                pqportable::SEED_RECORD_SIZE);
+
+            if (!record) {
+                throw JSONRPCError(
+                    RPC_WALLET_ERROR,
+                    util::ErrorString(record).original);
+            }
+
+            LOCK(pwallet->cs_wallet);
+            EnsureWalletIsUnlocked(*pwallet);
+
+            const auto result =
+                pwallet->RestoreMercaturaPQSeed(*record);
+
+            if (!result) {
+                throw JSONRPCError(
+                    RPC_WALLET_ERROR,
+                    util::ErrorString(result).original);
+            }
+
+            UniValue response(UniValue::VOBJ);
+            response.pushKV("imported", true);
+            response.pushKV(
+                "pq_recovery_pending",
+                pwallet->PQRecoveryPending());
+
+            return response;
+        },
+    };
+}
+
+RPCHelpMan extendpqrecoveryrange()
+{
+    return RPCHelpMan{
+        "extendpqrecoveryrange",
+        "\nExtend the native PQ deterministic recovery ranges.\n"
+        "The arguments specify absolute receive and change "
+        "address counts, not additional address counts.\n"
+        "Existing ranges cannot be reduced.\n"
+        "After extending a range, run rescanblockchain without "
+        "arguments to complete historical recovery.\n",
+        {
+            {"external_count", RPCArg::Type::NUM,
+                RPCArg::Optional::NO,
+                "Total receive address count"},
+            {"internal_count", RPCArg::Type::NUM,
+                RPCArg::Optional::NO,
+                "Total change address count"},
+        },
+        RPCResult{
+            RPCResult::Type::OBJ, "", "",
+            {
+                {RPCResult::Type::BOOL, "pq_recovery_pending",
+                    "Whether historical recovery remains pending"},
+            }
+        },
+        RPCExamples{
+            HelpExampleCli("extendpqrecoveryrange", "100 50")
+        },
+        [&](const RPCHelpMan& self,
+            const JSONRPCRequest& request) -> UniValue
+        {
+            const auto pwallet = GetWalletForJSONRPCRequest(request);
+            if (!pwallet) return UniValue::VNULL;
+
+            const int64_t external = request.params[0].getInt<int64_t>();
+            const int64_t internal = request.params[1].getInt<int64_t>();
+
+            if (external < 0 || internal < 0 ||
+                external > 100000 || internal > 100000 ||
+                external + internal > 100000) {
+                throw JSONRPCError(
+                    RPC_INVALID_PARAMETER,
+                    "Recovery counts must be nonnegative and "
+                    "must not exceed 100000 combined.");
+            }
+
+            LOCK(pwallet->cs_wallet);
+            EnsureWalletIsUnlocked(*pwallet);
+
+            const auto result =
+                pwallet->ExtendMercaturaPQRecoveryRange(
+                    static_cast<uint32_t>(external),
+                    static_cast<uint32_t>(internal));
+
+            if (!result) {
+                throw JSONRPCError(
+                    RPC_WALLET_ERROR,
+                    util::ErrorString(result).original);
+            }
+
+            UniValue response(UniValue::VOBJ);
+            response.pushKV(
+                "pq_recovery_pending",
+                pwallet->PQRecoveryPending());
+
+            return response;
+        },
     };
 }
 

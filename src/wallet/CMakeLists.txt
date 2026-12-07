@@ -16,6 +16,8 @@ add_library(bitcoin_wallet STATIC EXCLUDE_FROM_ALL
   interfaces.cpp
   mining.cpp
   pqgroup.cpp
+  pqportable.cpp
+  pqportable_file.cpp
   load.cpp
   migrate.cpp
   receive.cpp
@@ -45,3 +47,8 @@ target_link_libraries(bitcoin_wallet
     Boost::headers
     $<TARGET_NAME_IF_EXISTS:USDT::headers>
 )
+
+if(WIN32)
+  target_sources(bitcoin_wallet PRIVATE pqportable_file_win.cpp)
+  target_link_libraries(bitcoin_wallet PRIVATE advapi32)
+endif()

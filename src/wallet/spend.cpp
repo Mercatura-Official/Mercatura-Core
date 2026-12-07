@@ -485,6 +485,9 @@ util::Result<CoinsResult> FetchSelectedInputs(const CWallet& wallet, const CCoin
                                             const CoinSelectionParams& coin_selection_params)
 {
     AssertLockHeld(wallet.cs_wallet);
+    if (wallet.PQRecoveryPending()) {
+        return util::Error{_("Native PQ historical recovery is incomplete. Complete a full blockchain rescan before spending.")};
+    }
     if (!GetUnavailablePQGroupInputs(wallet, coin_control.ListSelected(), &coin_control).empty()) {
         return util::Error{_("Selected MercaWeave input is not currently available (spent or missing)")};
     }
@@ -607,6 +610,8 @@ CoinsResult AvailableCoins(const CWallet& wallet,
                            const CoinFilterParams& params)
 {
     AssertLockHeld(wallet.cs_wallet);
+
+    if (wallet.PQRecoveryPending()) return CoinsResult{};
 
     std::set<COutPoint> unavailable;
     if (wallet.PQGroupCatchupPending()) {

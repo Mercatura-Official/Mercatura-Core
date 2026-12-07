@@ -346,6 +346,8 @@ static const CRPCConvertParam vRPCConvertParams[] =
     { "echojson", 7, "arg7" },
     { "echojson", 8, "arg8" },
     { "echojson", 9, "arg9" },
+    {"extendpqrecoveryrange", 0, "external_count"},
+    {"extendpqrecoveryrange", 1, "internal_count"},
     { "rescanblockchain", 0, "start_height"},
     { "rescanblockchain", 1, "stop_height"},
     { "createwallet", 0, "wallet_name", ParamFormat::STRING },

@@ -79,6 +79,12 @@ const QStringList historyFilter = QStringList()
     << "signrawtransactionwithkey"
     << "walletpassphrase"
     << "walletpassphrasechange"
+    << "exportpqseed"
+    << "importpqseed"
+    << "exportpqprivkey"
+    << "importpqprivkey"
+    << "exportmercaweave"
+    << "importmercaweave"
     << "encryptwallet";
 
 }

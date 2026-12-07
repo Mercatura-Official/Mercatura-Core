@@ -68,7 +68,12 @@ struct Gate {
     ~Gate() { Release(); }
 };
 struct ReleaseGate { Gate& gate; ~ReleaseGate(){ gate.Release(); } };
-struct Fault { std::string record; bool throws{false}; unsigned hits{0}; };
+struct Fault {
+    std::string record;
+    bool throws{false};
+    unsigned hits{0};
+    bool commit{false};
+};
 class FaultBatch : public DatabaseBatch {
     std::unique_ptr<DatabaseBatch> inner;
     Fault& fault;
@@ -94,7 +99,18 @@ public:
     std::unique_ptr<DatabaseCursor> GetNewCursor() override { return inner->GetNewCursor(); }
     std::unique_ptr<DatabaseCursor> GetNewPrefixCursor(std::span<const std::byte> p) override { return inner->GetNewPrefixCursor(p); }
     bool TxnBegin() override { return inner->TxnBegin(); }
-    bool TxnCommit() override { return inner->TxnCommit(); }
+    bool TxnCommit() override {
+        if (fault.commit) {
+            fault.commit = false;
+            ++fault.hits;
+            if (fault.throws) {
+                throw std::runtime_error(
+                    "Injected recovery commit exception");
+            }
+            return false;
+        }
+        return inner->TxnCommit();
+    }
     bool TxnAbort() override { return inner->TxnAbort(); }
     bool HasActiveTxn() override { return inner->HasActiveTxn(); }
 };
@@ -597,5 +613,423 @@ BOOST_AUTO_TEST_CASE(stale_grouped_utxo_during_authentication)
     for(const auto& row:completed.getValues())BOOST_CHECK(row["txid"].get_str()!=point.hash.GetHex() || row["vout"].getInt<int>()!=1);
     notifications.reset();
 }
+
+BOOST_AUTO_TEST_CASE(native_portable_recovery_completion)
+{
+    PausedChain chain{*m_node.chain};
+
+    auto open = [&](const fs::path& path) {
+        DatabaseOptions options;
+        DatabaseStatus status;
+        bilingual_str error;
+
+        auto result = MakeSQLiteDatabase(path, options, status, error);
+        BOOST_REQUIRE_MESSAGE(result, error.original);
+        return result;
+    };
+
+    CWallet source(
+        &chain,
+        "native-portable-source",
+        open(m_path_root / "native-portable-source"));
+
+    {
+        LOCK(source.cs_wallet);
+        source.SetWalletFlag(
+            WALLET_FLAG_DESCRIPTORS | WALLET_FLAG_BLANK_WALLET);
+        BOOST_REQUIRE(source.InitializeMercaturaPQWallet());
+    }
+
+    const auto destination = source.GetNewMercaturaPQDestination(false);
+    BOOST_REQUIRE(destination);
+
+    const auto record = source.ExportMercaturaPQSeed();
+    BOOST_REQUIRE(record);
+
+    const auto funded = Fund(
+        GetScriptForDestination(*destination), 7 * COIN);
+
+    const auto txid = funded.vtx[0]->GetHash();
+
+    const auto genesis = Params().GetConsensus().hashGenesisBlock;
+    const int height = chain.getHeight().value();
+    auto tip = chain.getBlockHash(height);
+    std::optional<Txid> replacement_txid;
+
+    const auto path = m_path_root / "native-portable-target";
+
+    auto database = std::make_unique<FaultDatabase>(open(path));
+    auto& fault = database->fault;
+
+    auto target = std::make_unique<CWallet>(
+        &chain, "native-portable-target", std::move(database));
+
+    {
+        LOCK(target->cs_wallet);
+
+        target->SetWalletFlag(
+            WALLET_FLAG_DESCRIPTORS | WALLET_FLAG_BLANK_WALLET);
+
+        target->SetLastBlockProcessed(height, tip);
+
+        {
+            WalletRescanReserver active_scan(*target);
+            BOOST_REQUIRE(active_scan.reserve());
+            BOOST_CHECK(!target->RestoreMercaturaPQSeed(*record));
+            BOOST_CHECK(!target->PQRecoveryPending());
+            BOOST_CHECK(target->IsWalletFlagSet(WALLET_FLAG_BLANK_WALLET));
+            BOOST_CHECK_EQUAL(target->GetMercaturaPQKeyLocatorCount(), 0U);
+        }
+
+        BOOST_REQUIRE(target->RestoreMercaturaPQSeed(*record));
+        BOOST_CHECK(target->PQRecoveryPending());
+        BOOST_CHECK(target->mapWallet.empty());
+
+        WalletRescanReserver active_scan(*target);
+        BOOST_REQUIRE(active_scan.reserve());
+
+        BOOST_CHECK(!target->ExtendMercaturaPQRecoveryRange(2, 1));
+        BOOST_CHECK_EQUAL(
+            target->GetMercaturaPQKeyLocatorCount(), 1U);
+        BOOST_CHECK(target->PQRecoveryPending());
+    }
+
+    CWallet::ScanResult fabricated;
+    fabricated.last_scanned_block = tip;
+    fabricated.last_scanned_height = height;
+
+    // Matching endpoint information alone cannot authorize completion.
+    {
+        WalletRescanReserver reserver(*target);
+        BOOST_REQUIRE(reserver.reserve());
+
+        BOOST_CHECK(!target->CompleteMercaturaPQRecovery(
+            genesis, 0, fabricated, reserver));
+
+        BOOST_CHECK(target->PQRecoveryPending());
+
+        // Ordinary wallet initialization must remain possible
+        // even while historical recovery is pending.
+        const auto catchup = target->ScanForWalletTransactions(
+            tip, height, std::nullopt, reserver,
+            true, true, false);
+
+        BOOST_REQUIRE(
+            catchup.status == CWallet::ScanResult::SUCCESS);
+
+        BOOST_CHECK(!target->CompleteMercaturaPQRecovery(
+            genesis, 0, catchup, reserver));
+
+        BOOST_CHECK(target->PQRecoveryPending());
+
+        // Even an ordinary full scan cannot authorize completion.
+        const auto ordinary_full = target->ScanForWalletTransactions(
+            genesis, 0, std::nullopt, reserver,
+            true, false, false);
+
+        BOOST_REQUIRE(
+            ordinary_full.status == CWallet::ScanResult::SUCCESS);
+
+        BOOST_CHECK(!target->CompleteMercaturaPQRecovery(
+            genesis, 0, ordinary_full, reserver));
+
+        BOOST_CHECK(target->PQRecoveryPending());
+
+        // A partial historical scan is not sufficient.
+        const auto partial = target->ScanForWalletTransactions(
+            genesis, 0, height - 1, reserver,
+            true, false, false, /*complete_native_recovery=*/true);
+
+        BOOST_CHECK(partial.status == CWallet::ScanResult::FAILURE);
+
+        BOOST_CHECK(!target->CompleteMercaturaPQRecovery(
+            genesis, 0, partial, reserver));
+
+        BOOST_CHECK(target->PQRecoveryPending());
+    }
+
+
+    // An interrupted historical scan must not authorize
+    // recovery completion, even if some blocks were processed.
+    {
+        WalletRescanReserver reserver(*target);
+        BOOST_REQUIRE(reserver.reserve());
+
+        bool interrupted{false};
+
+        chain.before_read = [&](const uint256& hash,
+                                const interfaces::FoundBlock&) {
+            if (hash == chain.getBlockHash(height / 2)) {
+                interrupted = true;
+                target->AbortRescan();
+            }
+        };
+
+        const auto aborted = target->ScanForWalletTransactions(
+            genesis, 0, std::nullopt, reserver,
+            true, false, false, /*complete_native_recovery=*/true);
+
+        chain.before_read = {};
+
+        BOOST_REQUIRE(interrupted);
+        BOOST_CHECK(aborted.status == CWallet::ScanResult::USER_ABORT);
+
+        BOOST_CHECK(!target->CompleteMercaturaPQRecovery(
+            genesis, 0, aborted, reserver));
+
+        BOOST_CHECK(target->PQRecoveryPending());
+    }
+
+    CWallet::ScanResult successful;
+
+    {
+        WalletRescanReserver reserver(*target);
+        BOOST_REQUIRE(reserver.reserve());
+
+        successful = target->ScanForWalletTransactions(
+            genesis, 0, std::nullopt, reserver,
+            true, false, false, /*complete_native_recovery=*/true);
+
+        BOOST_REQUIRE(successful.status == CWallet::ScanResult::SUCCESS);
+        BOOST_REQUIRE(successful.last_scanned_height);
+        BOOST_CHECK_EQUAL(*successful.last_scanned_height, height);
+        BOOST_CHECK(successful.last_scanned_block == tip);
+
+        {
+            LOCK(target->cs_wallet);
+
+            BOOST_REQUIRE(target->mapWallet.contains(txid));
+            BOOST_CHECK(target->mapWallet.at(txid).isConfirmed());
+            BOOST_CHECK(target->PQRecoveryPending());
+        }
+
+        // Deliberately release the reservation without completion.
+    }
+
+    // Reorganize the real chain after the old receipt has been
+    // discovered, at the historical block-read boundary.
+    {
+        WalletRescanReserver reserver(*target);
+        BOOST_REQUIRE(reserver.reserve());
+
+        const auto orphan = tip;
+        bool reorganized{false};
+
+        chain.before_read = [&](const uint256& hash,
+                                const interfaces::FoundBlock&) {
+            if (hash != orphan || reorganized) return;
+
+            reorganized = true;
+
+            BlockValidationState state;
+            CBlockIndex* index;
+
+            {
+                LOCK(cs_main);
+                index = m_node.chainman->m_blockman.LookupBlockIndex(orphan);
+            }
+
+            BOOST_REQUIRE(index);
+            BOOST_REQUIRE(
+                m_node.chainman->ActiveChainstate().InvalidateBlock(
+                    state, index));
+
+            const auto replacement = Fund(
+                GetScriptForDestination(*destination), 11 * COIN);
+
+            replacement_txid = replacement.vtx[0]->GetHash();
+
+            BOOST_REQUIRE_EQUAL(chain.getHeight().value(), height);
+
+            tip = chain.getBlockHash(height);
+            BOOST_CHECK(tip != orphan);
+
+            {
+                LOCK(target->cs_wallet);
+                target->SetLastBlockProcessed(height, tip);
+            }
+        };
+
+        const auto reorganized_scan = target->ScanForWalletTransactions(
+            genesis, 0, std::nullopt, reserver,
+            true, false, false, /*complete_native_recovery=*/true);
+
+        chain.before_read = {};
+
+        BOOST_REQUIRE(reorganized);
+        BOOST_REQUIRE(replacement_txid);
+        BOOST_CHECK(
+            reorganized_scan.status != CWallet::ScanResult::SUCCESS);
+
+        BOOST_CHECK(!target->CompleteMercaturaPQRecovery(
+            genesis, 0, reorganized_scan, reserver));
+
+        BOOST_CHECK(target->PQRecoveryPending());
+    }
+
+    {
+        WalletRescanReserver reserver(*target);
+        BOOST_REQUIRE(reserver.reserve());
+
+        // Successful evidence from an earlier reservation is invalid.
+        BOOST_CHECK(!target->CompleteMercaturaPQRecovery(
+            genesis, 0, successful, reserver));
+
+        BOOST_CHECK(target->PQRecoveryPending());
+
+        successful = target->ScanForWalletTransactions(
+            genesis, 0, std::nullopt, reserver,
+            true, false, false, /*complete_native_recovery=*/true);
+
+        BOOST_REQUIRE(successful.status == CWallet::ScanResult::SUCCESS);
+
+        auto altered = successful;
+        altered.last_scanned_height = height - 1;
+
+        BOOST_CHECK(!target->CompleteMercaturaPQRecovery(
+            genesis, 0, altered, reserver));
+
+        BOOST_CHECK(target->PQRecoveryPending());
+
+        // Each injected write failure must leave recovery pending.
+        for (const auto& key : {
+                DBKeys::TX,
+                DBKeys::BESTBLOCK,
+                DBKeys::BESTBLOCK_NOMERKLE,
+                DBKeys::FLAGS}) {
+
+            fault.record = key;
+            fault.throws = false;
+            fault.hits = 0;
+
+            BOOST_CHECK(!target->CompleteMercaturaPQRecovery(
+                genesis, 0, successful, reserver));
+
+            BOOST_CHECK_EQUAL(fault.hits, 1U);
+            BOOST_CHECK(target->PQRecoveryPending());
+        }
+
+
+        // Exceptions must also preserve the pending recovery state.
+        for (const auto& key : {
+                DBKeys::TX,
+                DBKeys::BESTBLOCK,
+                DBKeys::BESTBLOCK_NOMERKLE,
+                DBKeys::FLAGS}) {
+
+            fault.record = key;
+            fault.throws = true;
+            fault.hits = 0;
+
+            bool failed{false};
+
+            try {
+                failed = !target->CompleteMercaturaPQRecovery(
+                    genesis, 0, successful, reserver);
+            } catch (const std::runtime_error&) {
+                failed = true;
+            }
+
+            BOOST_CHECK(failed);
+            BOOST_CHECK_EQUAL(fault.hits, 1U);
+            BOOST_CHECK(target->PQRecoveryPending());
+        }
+
+        // Fail before SQLite commits, both by return value
+        // and by exception. The durable pending flag must survive.
+        for (bool throws : {false, true}) {
+            fault.commit = true;
+            fault.throws = throws;
+            fault.hits = 0;
+
+            bool failed{false};
+            try {
+                failed = !target->CompleteMercaturaPQRecovery(
+                    genesis, 0, successful, reserver);
+            } catch (const std::runtime_error&) {
+                failed = true;
+            }
+
+            BOOST_CHECK(failed);
+            BOOST_CHECK_EQUAL(fault.hits, 1U);
+            BOOST_CHECK(target->PQRecoveryPending());
+
+            auto batch = target->GetDatabase().MakeBatch();
+            BOOST_CHECK(!batch->HasActiveTxn());
+
+            DataStream prefix;
+            prefix << DBKeys::FLAGS;
+
+            auto cursor = batch->GetNewPrefixCursor(
+                std::span<const std::byte>{prefix});
+
+            DataStream key, value;
+            BOOST_REQUIRE(cursor->Next(key, value) ==
+                DatabaseCursor::Status::MORE);
+
+            uint64_t flags{0};
+            value >> flags;
+
+            BOOST_CHECK(
+                flags & WALLET_FLAG_PQ_RECOVERY_PENDING);
+        }
+
+        fault.throws = false;
+
+        BOOST_REQUIRE(target->CompleteMercaturaPQRecovery(
+            genesis, 0, successful, reserver));
+
+        BOOST_CHECK(!target->PQRecoveryPending());
+
+        {
+            LOCK(target->cs_wallet);
+            BOOST_REQUIRE(target->mapWallet.contains(txid));
+            BOOST_CHECK(target->mapWallet.at(txid).isAbandoned());
+
+            BOOST_REQUIRE(replacement_txid);
+            BOOST_REQUIRE(target->mapWallet.contains(*replacement_txid));
+            BOOST_CHECK(
+                target->mapWallet.at(*replacement_txid).isConfirmed());
+        }
+
+        // Completion evidence cannot be consumed twice.
+        BOOST_CHECK(!target->CompleteMercaturaPQRecovery(
+            genesis, 0, successful, reserver));
+    }
+
+    target.reset();
+
+    CWallet reloaded(
+        &chain, "native-portable-reloaded", open(path));
+
+    bilingual_str error;
+    std::vector<bilingual_str> warnings;
+
+    BOOST_REQUIRE_MESSAGE(
+        reloaded.PopulateWalletFromDB(error, warnings) ==
+            DBErrors::LOAD_OK,
+        error.original);
+
+    {
+        LOCK(reloaded.cs_wallet);
+
+        reloaded.SetLastBlockProcessed(height, tip);
+
+        BOOST_CHECK(!reloaded.PQRecoveryPending());
+        BOOST_CHECK(reloaded.IsMine(*destination));
+        BOOST_REQUIRE(reloaded.mapWallet.contains(txid));
+        BOOST_CHECK(reloaded.mapWallet.at(txid).isAbandoned());
+
+        BOOST_REQUIRE(replacement_txid);
+        BOOST_REQUIRE(reloaded.mapWallet.contains(*replacement_txid));
+        BOOST_CHECK(
+            reloaded.mapWallet.at(*replacement_txid).isConfirmed());
+
+        const auto exported = reloaded.ExportMercaturaPQSeed();
+        BOOST_REQUIRE(exported);
+        BOOST_CHECK(*exported == *record);
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 } // namespace wallet

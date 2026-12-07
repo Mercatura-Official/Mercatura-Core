@@ -47,7 +47,8 @@ static RPCHelpMan getwalletinfo()
                         {RPCResult::Type::BOOL, "pq_group_authentication_pending", "MercaWeave accounting requires authentication"},
                         {RPCResult::Type::BOOL, "pq_group_catchup_pending", "MercaWeave transaction recovery is incomplete"},
                         {RPCResult::Type::STR, "pq_group_catchup_error", "Recovery limitation, or empty string"},
-                        {RPCResult::Type::BOOL, "accounting_complete", "Whether MercaWeave authentication and historical catch-up are complete; does not indicate general chain synchronization or ordinary rescan completion"},
+                        {RPCResult::Type::BOOL, "pq_recovery_pending", "Whether native PQ historical transaction recovery is incomplete"},
+                        {RPCResult::Type::BOOL, "accounting_complete", "Whether native PQ historical recovery and MercaWeave authentication and catch-up are complete; does not indicate general chain synchronization or ordinary rescan completion"},
                         {RPCResult::Type::OBJ, "mercaweave_recovery", "Grouped ownership recovery status, independent of ordinary wallet synchronization",
                         {
                             {RPCResult::Type::STR, "status", "complete, authentication_pending, catchup_pending, catchup_in_progress, or catchup_error"},
@@ -119,6 +120,7 @@ static RPCHelpMan getwalletinfo()
     obj.pushKV("pq_group_authentication_pending", pwallet->PQGroupAuthenticationPending());
     obj.pushKV("pq_group_catchup_pending", pwallet->PQGroupCatchupPending());
     obj.pushKV("pq_group_catchup_error", pwallet->PQGroupCatchupError());
+    obj.pushKV("pq_recovery_pending", pwallet->PQRecoveryPending());
     obj.pushKV("accounting_complete", IsWalletAccountingComplete(*pwallet));
 
     const auto recovery = pwallet->GetPQGroupRecoverySnapshot();
@@ -977,6 +979,9 @@ RPCHelpMan removeprunedfunds();
 RPCHelpMan importdescriptors();
 RPCHelpMan listdescriptors();
 RPCHelpMan backupwallet();
+RPCHelpMan exportpqseed();
+RPCHelpMan importpqseed();
+RPCHelpMan extendpqrecoveryrange();
 RPCHelpMan restorewallet();
 
 // coins
@@ -1026,6 +1031,9 @@ std::span<const CRPCCommand> GetWalletRPCCommands()
         {"wallet", &abandontransaction},
         {"wallet", &abortrescan},
         {"wallet", &backupwallet},
+        {"wallet", &exportpqseed},
+        {"wallet", &importpqseed},
+        {"wallet", &extendpqrecoveryrange},
         {"wallet", &bumpfee},
         {"wallet", &psbtbumpfee},
         {"wallet", &createwallet},

@@ -886,6 +886,15 @@ RPCHelpMan rescanblockchain()
             }
         }
 
+
+        if (pwallet->PQRecoveryPending() &&
+            (start_height != 0 || stop_height.has_value())) {
+            throw JSONRPCError(
+                RPC_INVALID_PARAMETER,
+                "Native PQ recovery requires a full blockchain rescan "
+                "from genesis without a stop height.");
+        }
+
         // We can't rescan unavailable blocks, stop and throw an error
         if (!pwallet->chain().hasBlocks(pwallet->GetLastBlockHash(), start_height, stop_height)) {
             if (pwallet->chain().havePruned() && pwallet->chain().getPruneHeight() >= start_height) {
@@ -901,7 +910,11 @@ RPCHelpMan rescanblockchain()
     }
 
     CWallet::ScanResult result =
-        pwallet->ScanForWalletTransactions(start_block, start_height, stop_height, reserver, /*fUpdate=*/true, /*save_progress=*/false);
+        pwallet->ScanForWalletTransactions(
+            start_block, start_height, stop_height, reserver,
+            /*fUpdate=*/true, /*save_progress=*/false,
+            /*show_progress=*/true,
+            /*complete_native_recovery=*/pwallet->PQRecoveryPending());
     switch (result.status) {
     case CWallet::ScanResult::SUCCESS:
         break;
@@ -911,6 +924,19 @@ RPCHelpMan rescanblockchain()
         throw JSONRPCError(RPC_MISC_ERROR, "Rescan aborted.");
         // no default case, so the compiler can warn about missing cases
     }
+
+    if (pwallet->PQRecoveryPending()) {
+        const auto completion =
+            pwallet->CompleteMercaturaPQRecovery(
+                start_block, start_height, result, reserver);
+
+        if (!completion) {
+            throw JSONRPCError(
+                RPC_WALLET_ERROR,
+                util::ErrorString(completion).original);
+        }
+    }
+
     UniValue response(UniValue::VOBJ);
     response.pushKV("start_height", start_height);
     response.pushKV("stop_height", result.last_scanned_height ? *result.last_scanned_height : UniValue());
