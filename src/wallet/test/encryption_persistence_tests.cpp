@@ -1973,5 +1973,149 @@ BOOST_AUTO_TEST_CASE(native_individual_pq_key_encryption_transition)
     BOOST_CHECK(*exported == portable_record);
 }
 
+// Exercise the complete pre-encryption inventory together. In particular, a
+// failed imported-key write occurs after the master seed has been staged, and
+// must roll back both without touching authenticated public recovery metadata.
+BOOST_FIXTURE_TEST_CASE(mixed_pq_encryption_transition_failures, AddressBookSetup)
+{
+    CWallet donor{m_node.chain.get(), "donor", OpenEncryptionDatabase(m_path_root / "mixed-donor")};
+    pqportable::SecureBytes individual;
+    MercaturaPQKeyCommitment commitment{};
+    {
+        LOCK(donor.cs_wallet);
+        donor.SetWalletFlag(WALLET_FLAG_DESCRIPTORS | WALLET_FLAG_LAST_HARDENED_XPUB_CACHED);
+        BOOST_REQUIRE(donor.InitializeMercaturaPQWallet());
+        const auto destination = donor.GetNewMercaturaPQDestination(false);
+        BOOST_REQUIRE(destination);
+        const auto& pq = std::get<WitnessV2MercaturaPQ>(*destination);
+        std::copy(pq.begin(), pq.end(), commitment.begin());
+        const auto exported = donor.ExportMercaturaPQPrivateKey(commitment);
+        BOOST_REQUIRE(exported);
+        individual = *exported;
+    }
+
+    const std::vector<std::pair<EncryptionFault, std::string>> faults{
+        {EncryptionFault::NONE, {}},
+        {EncryptionFault::BEGIN, {}},
+        {EncryptionFault::WRITE, DBKeys::MERCATURA_PQ_CRYPTED_SEED},
+        {EncryptionFault::ERASE, DBKeys::MERCATURA_PQ_SEED},
+        {EncryptionFault::WRITE, DBKeys::MERCATURA_PQ_IMPORTED_KEY},
+        {EncryptionFault::WRITE_THROW, DBKeys::MERCATURA_PQ_IMPORTED_KEY},
+        {EncryptionFault::COMMIT, {}},
+        {EncryptionFault::COMMIT_THROW, {}},
+        {EncryptionFault::REWRITE, {}},
+    };
+    for (size_t i = 0; i < faults.size(); ++i) {
+        BOOST_TEST_CONTEXT("mixed transition fault " << i) {
+            const auto path = m_path_root / fs::u8path(strprintf("mixed-transition-%d", i));
+            auto database = std::make_unique<EncryptionFaultDatabase>(OpenEncryptionDatabase(path));
+            auto& control = database->control;
+            auto target = std::make_unique<CWallet>(m_node.chain.get(), "mixed", std::move(database));
+            std::optional<CTxDestination> native, grouped;
+            std::optional<pqportable::SecureBytes> seed;
+            std::optional<std::vector<unsigned char>> groups;
+            CBlockLocator before;
+            bool had_cursor;
+            const bool committed = faults[i].first == EncryptionFault::NONE || faults[i].first == EncryptionFault::REWRITE;
+            {
+                LOCK(target->cs_wallet);
+                target->SetWalletFlag(WALLET_FLAG_DESCRIPTORS | WALLET_FLAG_LAST_HARDENED_XPUB_CACHED);
+                BOOST_REQUIRE(target->InitializeMercaturaPQWallet());
+                const auto native_destination = target->GetNewMercaturaPQDestination(false);
+                BOOST_REQUIRE(native_destination);
+                native = *native_destination;
+                const auto destination = target->GetNewPQGroupDestination("mixed");
+                BOOST_REQUIRE(destination);
+                grouped = *destination;
+                BOOST_REQUIRE(native);
+                BOOST_REQUIRE(grouped);
+                BOOST_REQUIRE(target->ImportMercaturaPQPrivateKey(individual));
+                seed = target->ExportMercaturaPQSeed();
+                groups = target->ExportMercaWeaveRecords();
+                BOOST_REQUIRE(seed);
+                BOOST_REQUIRE(groups);
+                const auto flags = target->GetWalletFlags();
+                had_cursor = WalletBatch(target->GetDatabase()).ReadPQGroupCatchup(before);
+                control.fault = faults[i].first;
+                control.record = faults[i].second;
+                if (faults[i].first == EncryptionFault::WRITE_THROW || faults[i].first == EncryptionFault::COMMIT_THROW) {
+                    BOOST_CHECK_THROW(target->EncryptWallet(OLD_PASSPHRASE), std::runtime_error);
+                } else {
+                    BOOST_CHECK_EQUAL(target->EncryptWallet(OLD_PASSPHRASE), faults[i].first == EncryptionFault::NONE);
+                }
+                BOOST_CHECK_EQUAL(control.hits, faults[i].first == EncryptionFault::NONE ? 0U : 1U);
+                BOOST_CHECK_EQUAL(target->HasEncryptionKeys(), committed);
+                BOOST_CHECK_EQUAL(target->IsLocked(), committed);
+                BOOST_CHECK_EQUAL(target->GetWalletFlags(), flags);
+                BOOST_CHECK(target->PQRecoveryPending());
+                BOOST_CHECK(target->IsMine(*native));
+                BOOST_CHECK(target->IsMine(*grouped));
+                BOOST_CHECK(!target->PQGroupAuthenticationPending());
+                {
+                    auto batch = target->GetDatabase().MakeBatch();
+                    BOOST_CHECK_EQUAL(batch->Exists(DBKeys::MERCATURA_PQ_SEED), !committed);
+                    BOOST_CHECK_EQUAL(batch->Exists(DBKeys::MERCATURA_PQ_CRYPTED_SEED), committed);
+                    MercaturaPQImportedKey imported;
+                    BOOST_REQUIRE(batch->Read(std::make_pair(DBKeys::MERCATURA_PQ_IMPORTED_KEY, commitment), imported));
+                    BOOST_CHECK_EQUAL(imported.encrypted, committed);
+                }
+                CBlockLocator after;
+                BOOST_CHECK_EQUAL(WalletBatch(target->GetDatabase()).ReadPQGroupCatchup(after), had_cursor);
+                BOOST_CHECK(after.vHave == before.vHave);
+                if (committed) {
+                    BOOST_CHECK(!target->HasMercaturaPQPlaintextSeed());
+                    BOOST_CHECK(!target->ExportMercaturaPQSeed());
+                    BOOST_CHECK(!target->ExportMercaturaPQPrivateKey(commitment));
+                    BOOST_CHECK(!target->ExportMercaWeaveRecords());
+                    BOOST_CHECK(!target->ResolveMercaturaPQChildSeed(commitment));
+                    BOOST_CHECK(!target->Unlock(SecureString{"wrong"}));
+                    BOOST_CHECK(target->IsLocked());
+                    BOOST_CHECK(!target->ChangeWalletPassphrase(SecureString{"wrong"}, NEW_PASSPHRASE));
+                    BOOST_CHECK(target->IsLocked());
+                    BOOST_REQUIRE(target->ChangeWalletPassphrase(OLD_PASSPHRASE, NEW_PASSPHRASE));
+                    BOOST_CHECK(target->IsLocked());
+                    BOOST_CHECK(!target->Unlock(OLD_PASSPHRASE));
+                    BOOST_REQUIRE(target->Unlock(NEW_PASSPHRASE));
+                }
+                const auto exported_seed = target->ExportMercaturaPQSeed();
+                const auto exported_individual = target->ExportMercaturaPQPrivateKey(commitment);
+                const auto exported_groups = target->ExportMercaWeaveRecords();
+                BOOST_REQUIRE(exported_seed);
+                BOOST_REQUIRE(exported_individual);
+                BOOST_REQUIRE(exported_groups);
+                BOOST_CHECK(*exported_seed == *seed);
+                BOOST_CHECK(*exported_individual == individual);
+                BOOST_CHECK(*exported_groups == *groups);
+            }
+            target.reset();
+            CWallet reloaded{m_node.chain.get(), "mixed-reloaded", OpenEncryptionDatabase(path)};
+            bilingual_str error;
+            std::vector<bilingual_str> warnings;
+            BOOST_REQUIRE(reloaded.PopulateWalletFromDB(error, warnings) == DBErrors::LOAD_OK);
+            {
+                LOCK(reloaded.cs_wallet);
+                BOOST_CHECK_EQUAL(reloaded.IsLocked(), committed);
+                BOOST_CHECK(reloaded.PQRecoveryPending());
+                BOOST_CHECK(reloaded.IsMine(*native));
+                BOOST_CHECK(reloaded.IsMine(*grouped));
+                BOOST_CHECK(!reloaded.PQGroupAuthenticationPending());
+                CBlockLocator cursor;
+                BOOST_CHECK_EQUAL(WalletBatch(reloaded.GetDatabase()).ReadPQGroupCatchup(cursor), had_cursor);
+                BOOST_CHECK(cursor.vHave == before.vHave);
+                if (committed) BOOST_REQUIRE(reloaded.Unlock(NEW_PASSPHRASE));
+                const auto exported_seed = reloaded.ExportMercaturaPQSeed();
+                const auto exported_individual = reloaded.ExportMercaturaPQPrivateKey(commitment);
+                const auto exported_groups = reloaded.ExportMercaWeaveRecords();
+                BOOST_REQUIRE(exported_seed);
+                BOOST_REQUIRE(exported_individual);
+                BOOST_REQUIRE(exported_groups);
+                BOOST_CHECK(*exported_seed == *seed);
+                BOOST_CHECK(*exported_individual == individual);
+                BOOST_CHECK(*exported_groups == *groups);
+            }
+        }
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 } // namespace wallet
