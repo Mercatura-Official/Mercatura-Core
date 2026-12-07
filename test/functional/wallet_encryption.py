@@ -8,12 +8,13 @@ import time
 import subprocess
 
 from test_framework.messages import hash256
+from test_framework.descriptors import descsum_create
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import (
     assert_raises_rpc_error,
     assert_equal,
 )
-from test_framework.wallet_util import WalletUnlock
+from test_framework.wallet_util import WalletUnlock, get_generate_key
 
 
 class WalletEncryptionTest(BitcoinTestFramework):
@@ -30,7 +31,15 @@ class WalletEncryptionTest(BitcoinTestFramework):
 
         # Make sure the wallet isn't encrypted first
         msg = "test message"
-        address = self.nodes[0].getnewaddress(address_type='legacy')
+        # Native wallets issue PQ destinations even for inherited address-type
+        # requests. Import an explicit message-signing key so this test still
+        # exercises descriptor encryption and signmessage authorization.
+        key = get_generate_key()
+        descriptor = descsum_create(f"pkh({key.privkey})")
+        assert_equal(self.nodes[0].importdescriptors([
+            {"desc": descriptor, "timestamp": "now"},
+        ])[0]["success"], True)
+        address = self.nodes[0].deriveaddresses(descriptor)[0]
         sig = self.nodes[0].signmessage(address, msg)
         assert self.nodes[0].verifymessage(address, sig, msg)
         assert_raises_rpc_error(-15, "Error: running with an unencrypted wallet, but walletpassphrase was called", self.nodes[0].walletpassphrase, 'ff', 1)
@@ -148,9 +157,13 @@ class WalletEncryptionTest(BitcoinTestFramework):
 
             # Load the dump into a new wallet
             do_wallet_tool("-wallet=noprivs_enc", f"-dumpfile={dumpfile_path}", "createfromdump")
+            # Check the durable before/after records rather than depending on
+            # an inherited log message that the transactional loader omits.
+            before_load = self.nodes[0].datadir_path / "noprivs_enc_before.dump"
+            do_wallet_tool("-wallet=noprivs_enc", f"-dumpfile={before_load}", "dump")
+            assert any(line.startswith("046d6b6579") for line in before_load.read_text().splitlines())
             # Load the wallet and make sure it is no longer encrypted
-            with self.nodes[0].assert_debug_log(["Detected extraneous encryption keys in this wallet without private keys. Removing extraneous encryption keys."]):
-                self.nodes[0].loadwallet("noprivs_enc")
+            self.nodes[0].loadwallet("noprivs_enc")
             noprivs_wallet = self.nodes[0].get_wallet_rpc("noprivs_enc")
             assert_raises_rpc_error(-15, "Error: running with an unencrypted wallet, but walletpassphrase was called.", noprivs_wallet.walletpassphrase, "pass", 1)
             noprivs_wallet.unloadwallet()
