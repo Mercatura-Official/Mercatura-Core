@@ -39,6 +39,37 @@ SecureBytes ComputeSeedMAC(
     return mac;
 }
 
+
+SecureBytes ComputePrivateKeyMAC(
+    std::span<const unsigned char, PRIVATE_KEY_PAYLOAD_SIZE> payload)
+{
+    const auto seed =
+        payload.subspan<PRIVATE_KEY_SECRET_OFFSET, SEED_SIZE>();
+
+    const auto genesis =
+        payload.subspan<PRIVATE_KEY_GENESIS_OFFSET, GENESIS_SIZE>();
+
+    SecureBytes auth_key(MAC_SIZE);
+    SecureBytes mac(MAC_SIZE);
+
+    const std::span<const unsigned char> domain{
+        reinterpret_cast<const unsigned char*>(
+            PRIVATE_KEY_AUTH_DOMAIN.data()),
+        PRIVATE_KEY_AUTH_DOMAIN.size()
+    };
+
+    CHMAC_SHA3_384(seed.data(), seed.size())
+        .Write(domain)
+        .Write(genesis)
+        .Finalize(auth_key);
+
+    CHMAC_SHA3_384(auth_key.data(), auth_key.size())
+        .Write(payload)
+        .Finalize(mac);
+
+    return mac;
+}
+
 /** Compare every MAC byte without an early mismatch return. */
 bool EqualMAC(
     std::span<const unsigned char, MAC_SIZE> a,
@@ -133,6 +164,97 @@ std::optional<DecodedSeed> DecodeSeed(
     decoded.seed.assign(seed.begin(), seed.end());
 
     return std::optional<DecodedSeed>{std::move(decoded)};
+}
+
+
+SecureBytes EncodePrivateKey(
+    const PrivateKeyMetadata& metadata,
+    std::span<const unsigned char, SEED_SIZE> seed)
+{
+    SecureBytes record(PRIVATE_KEY_RECORD_SIZE);
+
+    std::copy(PRIVATE_KEY_MAGIC.begin(), PRIVATE_KEY_MAGIC.end(),
+              record.begin() + PRIVATE_KEY_MAGIC_OFFSET);
+
+    WriteLE32(record.data() + PRIVATE_KEY_VERSION_OFFSET,
+              FORMAT_VERSION);
+
+    std::copy(metadata.genesis.begin(), metadata.genesis.end(),
+              record.begin() + PRIVATE_KEY_GENESIS_OFFSET);
+
+    WriteLE32(record.data() + PRIVATE_KEY_SCHEME_OFFSET,
+              SCHEME_VERSION);
+
+    std::copy(metadata.commitment.begin(), metadata.commitment.end(),
+              record.begin() + PRIVATE_KEY_COMMITMENT_OFFSET);
+
+    std::copy(seed.begin(), seed.end(),
+              record.begin() + PRIVATE_KEY_SECRET_OFFSET);
+
+    const auto payload =
+        std::span<const unsigned char>{record}
+            .first<PRIVATE_KEY_PAYLOAD_SIZE>();
+
+    const auto mac = ComputePrivateKeyMAC(payload);
+
+    std::copy(mac.begin(), mac.end(),
+              record.begin() + PRIVATE_KEY_MAC_OFFSET);
+
+    return record;
+}
+
+std::optional<DecodedPrivateKey> DecodePrivateKey(
+    std::span<const unsigned char> record,
+    const GenesisBytes& expected_genesis)
+{
+    if (record.size() != PRIVATE_KEY_RECORD_SIZE) {
+        return std::nullopt;
+    }
+
+    if (!std::equal(PRIVATE_KEY_MAGIC.begin(),
+                    PRIVATE_KEY_MAGIC.end(),
+                    record.begin() + PRIVATE_KEY_MAGIC_OFFSET)) {
+        return std::nullopt;
+    }
+
+    if (ReadLE32(record.data() + PRIVATE_KEY_VERSION_OFFSET) !=
+            FORMAT_VERSION ||
+        ReadLE32(record.data() + PRIVATE_KEY_SCHEME_OFFSET) !=
+            SCHEME_VERSION) {
+        return std::nullopt;
+    }
+
+    if (!std::equal(expected_genesis.begin(), expected_genesis.end(),
+                    record.begin() + PRIVATE_KEY_GENESIS_OFFSET)) {
+        return std::nullopt;
+    }
+
+    const auto computed_mac = ComputePrivateKeyMAC(
+        record.first<PRIVATE_KEY_PAYLOAD_SIZE>());
+
+    if (!EqualMAC(
+            record.subspan<PRIVATE_KEY_MAC_OFFSET, MAC_SIZE>(),
+            std::span<const unsigned char>{computed_mac}
+                .first<MAC_SIZE>())) {
+        return std::nullopt;
+    }
+
+    DecodedPrivateKey decoded;
+    decoded.metadata.genesis = expected_genesis;
+
+    const auto commitment =
+        record.subspan<PRIVATE_KEY_COMMITMENT_OFFSET,
+                       PRIVATE_KEY_COMMITMENT_SIZE>();
+
+    std::copy(commitment.begin(), commitment.end(),
+              decoded.metadata.commitment.begin());
+
+    const auto seed =
+        record.subspan<PRIVATE_KEY_SECRET_OFFSET, SEED_SIZE>();
+
+    decoded.seed.assign(seed.begin(), seed.end());
+
+    return std::optional<DecodedPrivateKey>{std::move(decoded)};
 }
 
 } // namespace wallet::pqportable

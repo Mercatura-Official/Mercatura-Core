@@ -52,6 +52,8 @@ const std::string PQGROUP_MONITORING{"mercaturapqgroupmonitoring"};
 const std::string MERCATURA_PQ_SEED{"mercaturapqseed"};
 const std::string MERCATURA_PQ_CRYPTED_SEED{"mercaturapqcryptedseed"};
 const std::string MERCATURA_PQ_KEY_LOCATOR{"mercaturapqkeylocator"};
+const std::string MERCATURA_PQ_IMPORTED_KEY{"mercaturapqimportedkey"};
+const std::string MERCATURA_PQ_IMPORTED_COUNT{"mercaturapqimportedcount"};
 const std::string MINVERSION{"minversion"};
 const std::string NAME{"name"};
 const std::string OLD_KEY{"wkey"};
@@ -166,6 +168,23 @@ bool WalletBatch::EraseMasterKey(unsigned int id)
     return EraseIC(std::make_pair(DBKeys::MASTER_KEY, id));
 }
 
+
+
+bool WalletBatch::WriteMercaturaPQImportedKey(
+    const MercaturaPQKeyCommitment& commitment,
+    const MercaturaPQImportedKey& record,
+    bool overwrite)
+{
+    return record.IsStructurallyValid() &&
+        WriteIC(std::make_pair(DBKeys::MERCATURA_PQ_IMPORTED_KEY,
+                               commitment), record, overwrite);
+}
+
+bool WalletBatch::WriteMercaturaPQImportedCount(uint32_t count)
+{
+    return count > 0 && count <= MAX_MERCATURA_PQ_IMPORTED_KEYS &&
+        WriteIC(DBKeys::MERCATURA_PQ_IMPORTED_COUNT, count);
+}
 
 bool WalletBatch::WriteMercaturaPQState(
     const MercaturaPQWalletState& state)
@@ -1375,6 +1394,71 @@ static DBErrors LoadMercaturaPQWalletRecords(
     return DBErrors::LOAD_OK;
 }
 
+
+static DBErrors LoadMercaturaPQImportedKeys(
+    CWallet* pwallet, DatabaseBatch& batch)
+    EXCLUSIVE_LOCKS_REQUIRED(pwallet->cs_wallet)
+{
+    AssertLockHeld(pwallet->cs_wallet);
+
+    std::optional<uint32_t> expected_count;
+
+    const auto count_result = LoadRecords(
+        pwallet, batch, DBKeys::MERCATURA_PQ_IMPORTED_COUNT,
+        [&](CWallet*, DataStream& key, DataStream& value,
+            std::string& error) {
+            uint32_t count;
+            value >> count;
+            if (!key.empty() || !value.empty() || expected_count ||
+                count == 0 || count > MAX_MERCATURA_PQ_IMPORTED_KEYS) {
+                error = "Invalid imported PQ key count";
+                return DBErrors::CORRUPT;
+            }
+            expected_count = count;
+            return DBErrors::LOAD_OK;
+        });
+
+    if (count_result.m_result != DBErrors::LOAD_OK) {
+        return count_result.m_result;
+    }
+
+    const auto key_result = LoadRecords(
+        pwallet, batch, DBKeys::MERCATURA_PQ_IMPORTED_KEY,
+        [](CWallet* wallet, DataStream& key, DataStream& value,
+           std::string& error) EXCLUSIVE_LOCKS_REQUIRED(wallet->cs_wallet) {
+            MercaturaPQKeyCommitment commitment{};
+            MercaturaPQImportedKey record;
+            key >> commitment;
+            value >> record;
+
+            if (!key.empty() || !value.empty() ||
+                !wallet->LoadMercaturaPQImportedKey(
+                    commitment, std::move(record))) {
+                error = "Invalid imported native PQ key";
+                return DBErrors::CORRUPT;
+            }
+            return DBErrors::LOAD_OK;
+        });
+
+    if (key_result.m_result != DBErrors::LOAD_OK) {
+        return key_result.m_result;
+    }
+
+    const auto actual = pwallet->GetMercaturaPQImportedKeyCount();
+    const bool required =
+        pwallet->IsWalletFlagSet(WALLET_FLAG_PQ_IMPORTED_KEYS);
+
+    if (required != expected_count.has_value() ||
+        required != (actual != 0) ||
+        actual != expected_count.value_or(0)) {
+        pwallet->WalletLogPrintf(
+            "Missing or inconsistent imported native PQ key records\n");
+        return DBErrors::CORRUPT;
+    }
+
+    return DBErrors::LOAD_OK;
+}
+
 static DBErrors LoadDecryptionKeys(CWallet* pwallet, DatabaseBatch& batch) EXCLUSIVE_LOCKS_REQUIRED(pwallet->cs_wallet)
 {
     AssertLockHeld(pwallet->cs_wallet);
@@ -1437,6 +1521,9 @@ DBErrors WalletBatch::LoadWallet(CWallet* pwallet)
         result = std::max(
             LoadMercaturaPQWalletRecords(pwallet, *m_batch),
             result);
+
+        result = std::max(
+            LoadMercaturaPQImportedKeys(pwallet, *m_batch), result);
 
         // Check paired metadata presence before publishing grouped ownership.
         bool group_records_loaded{false}, group_records_required{false};

@@ -78,6 +78,8 @@ extern const std::string MERCATURA_PQ_STATE;
 extern const std::string MERCATURA_PQ_SEED;
 extern const std::string MERCATURA_PQ_CRYPTED_SEED;
 extern const std::string MERCATURA_PQ_KEY_LOCATOR;
+extern const std::string MERCATURA_PQ_IMPORTED_KEY;
+extern const std::string MERCATURA_PQ_IMPORTED_COUNT;
 extern const std::string MINVERSION;
 extern const std::string NAME;
 extern const std::string OLD_KEY;
@@ -242,6 +244,13 @@ public:
     bool WriteCryptedKey(const CPubKey& vchPubKey, const std::vector<unsigned char>& vchCryptedSecret, const CKeyMetadata &keyMeta);
     bool WriteMasterKey(unsigned int nID, const CMasterKey& kMasterKey);
     bool EraseMasterKey(unsigned int id);
+
+    bool WriteMercaturaPQImportedKey(
+        const MercaturaPQKeyCommitment& commitment,
+        const MercaturaPQImportedKey& record,
+        bool overwrite = false);
+
+    bool WriteMercaturaPQImportedCount(uint32_t count);
 
     bool WriteMercaturaPQState(const MercaturaPQWalletState& state);
     bool WritePQGroupRecords(const PQGroupRecords&);

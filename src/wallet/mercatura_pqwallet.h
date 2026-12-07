@@ -6,6 +6,7 @@
 #define BITCOIN_WALLET_MERCATURA_PQWALLET_H
 
 #include <crypto/mercatura_pqkey.h>
+#include <wallet/crypter.h>
 
 #include <serialize.h>
 
@@ -102,6 +103,28 @@ struct MercaturaPQCryptedSeed
     bool IsStructurallyValid() const
     {
         return !ciphertext.empty();
+    }
+};
+
+
+inline constexpr size_t MAX_MERCATURA_PQ_IMPORTED_KEYS{4096};
+
+/** Independent Standard PQ child seed, never a derivation locator. */
+struct MercaturaPQImportedKey
+{
+    uint32_t version{1};
+    bool encrypted{false};
+    CKeyingMaterial material;
+
+    SERIALIZE_METHODS(MercaturaPQImportedKey, obj)
+    {
+        READWRITE(obj.version, obj.encrypted, obj.material);
+    }
+
+    bool IsStructurallyValid() const
+    {
+        return version == 1 &&
+            material.size() == (encrypted ? 48U : 32U);
     }
 };
 

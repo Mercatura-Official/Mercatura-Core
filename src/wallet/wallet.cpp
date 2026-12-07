@@ -375,7 +375,10 @@ private:
     {
         LOCK(m_wallet.cs_wallet);
         const auto grouped = m_wallet.GetPQGroupScripts();
-        const size_t count{m_wallet.GetMercaturaPQKeyLocatorCount() + grouped.size()};
+        const size_t count{
+            m_wallet.GetMercaturaPQKeyLocatorCount() +
+            m_wallet.GetMercaturaPQImportedKeyCount() +
+            grouped.size()};
         if (count == m_last_pq_key_count) return;
         // Committed PQ ownership records are append-only. Refresh after new
         // receive/change destinations are registered, including while scanning.
@@ -1050,6 +1053,95 @@ void CWallet::AddToSpends(const CWalletTx& wtx)
         AddToSpends(txin.prevout, wtx.GetHash());
 }
 
+
+/** Regenerate the public key before trusting independent seed material. */
+static bool VerifyImportedPQSeed(
+    const CKeyingMaterial& seed,
+    const MercaturaPQKeyCommitment& expected)
+{
+    if (seed.size() != 32) return false;
+
+    std::array<unsigned char, MERCATURA_MLDSA65_PUBLIC_KEY_SIZE> pk{};
+    CKeyingMaterial sk(MERCATURA_MLDSA65_SECRET_KEY_SIZE);
+
+    if (mercatura_mldsa65_keypair_from_seed(
+            pk.data(), pk.size(), sk.data(), sk.size(),
+            seed.data(), seed.size()) != 1) {
+        return false;
+    }
+
+    MercaturaPQKeyCommitment actual{};
+    return ComputeMercaturaPQKeyCommitmentV1(actual, pk) &&
+           actual == expected;
+}
+
+static uint256 ImportedPQEncryptionIV(
+    const MercaturaPQKeyCommitment& commitment)
+{
+    static constexpr char TAG[]{
+        "Mercatura/PQImportedKeyEncryptionIV/v1"
+    };
+
+    const auto hash =
+        MercaturaPQWalletTaggedSHA256(TAG, commitment);
+
+    return uint256{std::span<const unsigned char>{hash}};
+}
+
+static bool EncryptImportedPQKey(
+    const CKeyingMaterial& wallet_key,
+    const MercaturaPQKeyCommitment& commitment,
+    const CKeyingMaterial& seed,
+    MercaturaPQImportedKey& record)
+{
+    if (!VerifyImportedPQSeed(seed, commitment)) return false;
+
+    std::vector<unsigned char> ciphertext;
+
+    if (!EncryptSecret(wallet_key, seed,
+                       ImportedPQEncryptionIV(commitment),
+                       ciphertext)) {
+        return false;
+    }
+
+    record.encrypted = true;
+    record.material.assign(ciphertext.begin(), ciphertext.end());
+
+    return record.IsStructurallyValid();
+}
+
+static std::optional<CKeyingMaterial> DecodeImportedPQKey(
+    const CKeyingMaterial& wallet_key,
+    const MercaturaPQKeyCommitment& commitment,
+    const MercaturaPQImportedKey& record)
+{
+    if (!record.IsStructurallyValid()) return std::nullopt;
+
+    CKeyingMaterial seed;
+
+    if (record.encrypted) {
+        if (wallet_key.size() != WALLET_CRYPTO_KEY_SIZE) {
+            return std::nullopt;
+        }
+
+        const std::vector<unsigned char> ciphertext{
+            record.material.begin(), record.material.end()};
+
+        if (!DecryptSecret(wallet_key, ciphertext,
+                           ImportedPQEncryptionIV(commitment), seed)) {
+            return std::nullopt;
+        }
+    } else {
+        seed = record.material;
+    }
+
+    if (!VerifyImportedPQSeed(seed, commitment)) {
+        return std::nullopt;
+    }
+
+    return std::optional<CKeyingMaterial>{std::move(seed)};
+}
+
 bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase, bilingual_str* error)
 {
     LOCK2(m_relock_mutex, cs_wallet);
@@ -1078,6 +1170,7 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase, bilingual_s
     std::vector<std::function<void()>> publish_keys;
     publish_keys.reserve(m_spk_managers.size());
     std::optional<MercaturaPQCryptedSeed> new_pq_crypted_seed;
+    decltype(m_mercatura_pq_imported_keys) encrypted_imported_keys;
     {
         WalletBatch encrypted_batch{GetDatabase()};
         if (!encrypted_batch.TxnBegin()) return fail("Error: Could not begin wallet encryption database transaction.");
@@ -1103,6 +1196,24 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase, bilingual_s
             }
             new_pq_crypted_seed = std::move(crypted_seed);
         }
+
+        for (const auto& [commitment, record] :
+             m_mercatura_pq_imported_keys) {
+            MercaturaPQImportedKey encrypted_record;
+
+            if (record.encrypted ||
+                !EncryptImportedPQKey(
+                    plain_master_key, commitment,
+                    record.material, encrypted_record) ||
+                !encrypted_batch.WriteMercaturaPQImportedKey(
+                    commitment, encrypted_record, /*overwrite=*/true)) {
+                return abort("Error: Could not encrypt imported PQ key.");
+            }
+
+            encrypted_imported_keys.emplace(
+                commitment, std::move(encrypted_record));
+        }
+
         for (const auto& [id, spk_man] : m_spk_managers) {
             std::function<void()> publish;
             if (!spk_man->Encrypt(plain_master_key, &encrypted_batch, &publish)) {
@@ -1119,6 +1230,9 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase, bilingual_s
     nMasterKeyMaxID = master_key_id;
     for (auto& publish : publish_keys) publish();
     if (new_pq_crypted_seed) m_mercatura_pq_crypted_seed = std::move(*new_pq_crypted_seed);
+    m_mercatura_pq_imported_keys.swap(encrypted_imported_keys);
+    // Destroy the old plaintext records using their secure allocators.
+    encrypted_imported_keys.clear();
     struct Relock {
         CWallet& wallet;
         bool required{true};
@@ -1941,8 +2055,7 @@ bool CWallet::IsMine(const CScript& script) const
                 pq->end(),
                 commitment.begin());
 
-            return m_mercatura_pq_key_locators.contains(
-                commitment);
+            return HasMercaturaPQStandardKey(commitment);
         }
     }
 
@@ -2709,11 +2822,7 @@ struct MercaturaPQGeneratedSignature
 
 static std::optional<MercaturaPQGeneratedSignature>
 SignMercaturaPQInput(
-    std::span<
-        const unsigned char,
-        MERCATURA_PQ_MASTER_SEED_SIZE>
-        master_seed,
-    const MercaturaPQKeyLocator& locator,
+    const CWallet& wallet,
     const MercaturaPQKeyCommitment& expected_commitment,
     const CMutableTransaction& tx,
     uint32_t input_index,
@@ -2722,26 +2831,18 @@ SignMercaturaPQInput(
     std::string& error)
 {
     auto child_seed{
-        DeriveMercaturaPQChildSeed(
-            master_seed,
-            genesis_hash,
-            locator.account,
-            locator.branch,
-            locator.index)
+        wallet.ResolveMercaturaPQChildSeed(expected_commitment)
     };
 
     if (!child_seed.has_value()) {
         error =
-            "Mercatura PQ child-key derivation failed";
+            "Mercatura PQ private key is unavailable; wallet may be locked";
         return std::nullopt;
     }
 
     MercaturaPQGeneratedSignature result;
 
-    std::array<
-        uint8_t,
-        MERCATURA_MLDSA65_SECRET_KEY_SIZE>
-        secret_key{};
+    CKeyingMaterial secret_key(MERCATURA_MLDSA65_SECRET_KEY_SIZE);
 
     if (mercatura_mldsa65_keypair_from_seed(
             result.public_key.data(),
@@ -2934,11 +3035,16 @@ std::optional<PSBTError> CWallet::FillPQGroupPSBT(PartiallySignedTransaction& so
                     std::copy(key->begin(),key->end(),record.pk.begin());
                 } else {
                     MercaturaPQKeyCommitment commitment{}; std::copy(program.begin(),program.end(),commitment.begin());
-                    const auto locator = GetMercaturaPQKeyLocator(commitment);
-                    if (!locator || !unlocked) return PSBTError::INCOMPLETE;
-                    auto child = DeriveMercaturaPQChildSeed(master,genesis,locator->account,locator->branch,locator->index);
-                    if (!child) return PSBTError::INCOMPLETE;
-                    Clean clean_child{child->data(),child->size()}; mercaweave::KeyPair generated_key(*child); record.pk = generated_key.pk;
+                    const auto seed = ResolveMercaturaPQChildSeed(commitment);
+                    if (!seed || seed->size() != 32) return PSBTError::INCOMPLETE;
+                    B32 child{};
+                    Clean clean_child{child.data(),child.size()};
+                    std::copy(seed->begin(),seed->end(),child.begin());
+                    mercaweave::KeyPair generated_key(child);
+                    MercaturaPQKeyCommitment actual{};
+                    if (!ComputeMercaturaPQKeyCommitmentV1(actual,generated_key.pk) ||
+                        actual != commitment) return PSBTError::INCOMPLETE;
+                    record.pk = generated_key.pk;
                 }
             } else return PSBTError::UNSUPPORTED;
             records.push_back(record);
@@ -2973,7 +3079,7 @@ std::optional<PSBTError> CWallet::FillPQGroupPSBT(PartiallySignedTransaction& so
                 if (info.complete[i] || !spent[i].scriptPubKey.IsWitnessProgram(version, program) || version != 2) continue;
                 MercaturaPQKeyCommitment commitment{};
                 std::copy(program.begin(), program.end(), commitment.begin());
-                if (GetMercaturaPQKeyLocator(commitment)) ++count;
+                if (HasMercaturaPQStandardKey(commitment)) ++count;
             }
         }
         if (sign) {
@@ -3004,11 +3110,10 @@ std::optional<PSBTError> CWallet::FillPQGroupPSBT(PartiallySignedTransaction& so
                 int version; Bytes program; spent[i].scriptPubKey.IsWitnessProgram(version,program);
                 if (version != 2 || info.complete[i]) continue;
                 MercaturaPQKeyCommitment commitment{}; std::copy(program.begin(),program.end(),commitment.begin());
-                const auto locator = GetMercaturaPQKeyLocator(commitment);
-                if (!locator) continue;
-                if (!unlocked) return PSBTError::INCOMPLETE;
+                if (!HasMercaturaPQStandardKey(commitment)) continue;
+                if (IsLocked()) return PSBTError::INCOMPLETE;
                 std::string error;
-                const auto signature = SignMercaturaPQInput(master,*locator,commitment,info.tx,i,genesis,native,error);
+                const auto signature = SignMercaturaPQInput(*this,commitment,info.tx,i,genesis,native,error);
                 if (!signature || !SetMercaturaPQPSBTSignature(staged.inputs[i],signature->signature)) return PSBTError::INCOMPLETE;
                 ++count;
             }
@@ -3158,11 +3263,9 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint,
             return false;
         }
 
-        if (m_mercatura_pq_master_seed.size() !=
-            MERCATURA_PQ_WALLET_MASTER_SEED_SIZE) {
+        if (IsLocked()) {
             input_errors[0] =
-                Untranslated(
-                    "Mercatura PQ master seed is unavailable; wallet may be locked");
+                Untranslated("Mercatura PQ wallet is locked");
             return false;
         }
 
@@ -3173,9 +3276,6 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint,
 
         std::vector<MercaturaPQKeyCommitment> commitments;
         commitments.reserve(tx.vin.size());
-
-        std::vector<MercaturaPQKeyLocator> locators;
-        locators.reserve(tx.vin.size());
 
         for (size_t i = 0; i < tx.vin.size(); ++i) {
             const CTxIn& input{
@@ -3227,13 +3327,7 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint,
                 pq_destination->end(),
                 commitment.begin());
 
-            const auto locator_it{
-                m_mercatura_pq_key_locators.find(
-                    commitment)
-            };
-
-            if (locator_it ==
-                m_mercatura_pq_key_locators.end()) {
+            if (!HasMercaturaPQStandardKey(commitment)) {
                 input_errors[i] =
                     Untranslated(
                         "Mercatura PQ private key is not available for this input");
@@ -3246,8 +3340,6 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint,
             commitments.push_back(
                 commitment);
 
-            locators.push_back(
-                locator_it->second);
         }
 
         PrecomputedTransactionData txdata;
@@ -3267,14 +3359,6 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint,
         const uint256 genesis_hash{
             Params().GetConsensus().hashGenesisBlock
         };
-
-        const std::span<
-            const unsigned char,
-            MERCATURA_PQ_MASTER_SEED_SIZE>
-            master_seed{
-                m_mercatura_pq_master_seed.data(),
-                MERCATURA_PQ_MASTER_SEED_SIZE
-            };
 
         // Stage every witness first. Nothing is written into the
         // transaction until all inputs have signed successfully.
@@ -3329,8 +3413,7 @@ bool CWallet::SignTransaction(CMutableTransaction& tx, const std::map<COutPoint,
 
             auto generated{
                 SignMercaturaPQInput(
-                    master_seed,
-                    locators[i],
+                    *this,
                     commitments[i],
                     tx,
                     static_cast<uint32_t>(i),
@@ -3571,12 +3654,7 @@ std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bo
             pq_destination->end(),
             commitment.begin());
 
-        const auto locator{
-            GetMercaturaPQKeyLocator(
-                commitment)
-        };
-
-        if (!locator.has_value()) {
+        if (!HasMercaturaPQStandardKey(commitment)) {
             // This wallet does not own the PQ input. Leave it available
             // for another signer rather than failing the whole PSBT.
             continue;
@@ -3605,9 +3683,7 @@ std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bo
             return PSBTError::MISSING_INPUTS;
         }
 
-        if (m_mercatura_pq_master_seed.size() !=
-            MERCATURA_PQ_WALLET_MASTER_SEED_SIZE) {
-            // Most commonly this means the wallet is locked.
+        if (IsLocked()) {
             return PSBTError::INCOMPLETE;
         }
 
@@ -3615,20 +3691,11 @@ std::optional<PSBTError> CWallet::FillPSBT(PartiallySignedTransaction& psbtx, bo
             Params().GetConsensus().hashGenesisBlock
         };
 
-        const std::span<
-            const unsigned char,
-            MERCATURA_PQ_MASTER_SEED_SIZE>
-            master_seed{
-                m_mercatura_pq_master_seed.data(),
-                MERCATURA_PQ_MASTER_SEED_SIZE
-            };
-
         std::string signing_error;
 
         auto generated{
             SignMercaturaPQInput(
-                master_seed,
-                *locator,
+                *this,
                 commitment,
                 *pq_work.tx,
                 static_cast<uint32_t>(i),
@@ -5275,6 +5342,25 @@ bool CWallet::Unlock(
             }
         }
 
+
+        for (const auto& [commitment, record] :
+             m_mercatura_pq_imported_keys) {
+            if (!record.encrypted ||
+                !DecodeImportedPQKey(vMasterKeyIn, commitment, record)) {
+                if (!m_mercatura_pq_master_seed.empty()) {
+                    memory_cleanse(m_mercatura_pq_master_seed.data(),
+                                   m_mercatura_pq_master_seed.size());
+                }
+                m_mercatura_pq_master_seed.clear();
+
+                if (!vMasterKey.empty()) {
+                    memory_cleanse(vMasterKey.data(), vMasterKey.size());
+                }
+                vMasterKey.clear();
+                return false;
+            }
+        }
+
         bool groups_authenticated;
         try {
             groups_authenticated = AuthenticatePQGroups(pq_master_seed);
@@ -5523,6 +5609,106 @@ bool CWallet::LoadMercaturaPQKeyLocator(
         .second;
 }
 
+
+bool CWallet::HasMercaturaPQStandardKey(
+    const MercaturaPQKeyCommitment& commitment) const
+{
+    AssertLockHeld(cs_wallet);
+
+    return m_mercatura_pq_key_locators.contains(commitment) ||
+           m_mercatura_pq_imported_keys.contains(commitment);
+}
+
+size_t CWallet::GetMercaturaPQImportedKeyCount() const
+{
+    AssertLockHeld(cs_wallet);
+    return m_mercatura_pq_imported_keys.size();
+}
+
+bool CWallet::IsMercaturaPQImportedOnlyScript(
+    const CScript& script) const
+{
+    AssertLockHeld(cs_wallet);
+
+    CTxDestination destination;
+    if (!ExtractDestination(script, destination)) return false;
+
+    const auto* pq = std::get_if<WitnessV2MercaturaPQ>(&destination);
+    if (!pq) return false;
+
+    MercaturaPQKeyCommitment commitment{};
+    std::copy(pq->begin(), pq->end(), commitment.begin());
+
+    return m_mercatura_pq_imported_keys.contains(commitment) &&
+           !m_mercatura_pq_key_locators.contains(commitment);
+}
+
+std::optional<CKeyingMaterial> CWallet::ResolveMercaturaPQChildSeed(
+    const MercaturaPQKeyCommitment& commitment) const
+{
+    AssertLockHeld(cs_wallet);
+
+    if (IsLocked()) return std::nullopt;
+
+    // Deterministic ownership remains authoritative if both records exist.
+    if (const auto locator = GetMercaturaPQKeyLocator(commitment)) {
+        if (m_mercatura_pq_master_seed.size() != 32) {
+            return std::nullopt;
+        }
+
+        auto child = DeriveMercaturaPQChildSeed(
+            std::span<const unsigned char, 32>{
+                m_mercatura_pq_master_seed.data(), 32},
+            Params().GetConsensus().hashGenesisBlock,
+            locator->account, locator->branch, locator->index);
+
+        if (!child) return std::nullopt;
+
+        struct Clean {
+            void* data;
+            size_t size;
+            ~Clean() { memory_cleanse(data, size); }
+        } clean{child->data(), child->size()};
+
+        return CKeyingMaterial(child->begin(), child->end());
+    }
+
+    const auto found = m_mercatura_pq_imported_keys.find(commitment);
+
+    if (found == m_mercatura_pq_imported_keys.end()) {
+        return std::nullopt;
+    }
+
+    return DecodeImportedPQKey(vMasterKey, commitment, found->second);
+}
+
+bool CWallet::LoadMercaturaPQImportedKey(
+    const MercaturaPQKeyCommitment& commitment,
+    MercaturaPQImportedKey record)
+{
+    AssertLockHeld(cs_wallet);
+
+    if (!HasMercaturaPQState() ||
+        IsWalletFlagSet(WALLET_FLAG_BLANK_WALLET) ||
+        IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) ||
+        IsWalletFlagSet(WALLET_FLAG_EXTERNAL_SIGNER) ||
+        !IsWalletFlagSet(WALLET_FLAG_PQ_IMPORTED_KEYS) ||
+        !record.IsStructurallyValid() ||
+        record.encrypted != HasEncryptionKeys() ||
+        m_mercatura_pq_imported_keys.size() >=
+            MAX_MERCATURA_PQ_IMPORTED_KEYS) {
+        return false;
+    }
+
+    if (!record.encrypted &&
+        !VerifyImportedPQSeed(record.material, commitment)) {
+        return false;
+    }
+
+    return m_mercatura_pq_imported_keys.emplace(
+        commitment, std::move(record)).second;
+}
+
 bool CWallet::HasMercaturaPQKeyCommitment(
     const MercaturaPQKeyCommitment& commitment) const
 {
@@ -5562,10 +5748,18 @@ std::vector<CScript> CWallet::GetMercaturaPQScriptPubKeys() const
 {
     AssertLockHeld(cs_wallet);
     std::vector<CScript> scripts;
-    scripts.reserve(m_mercatura_pq_key_locators.size());
+    scripts.reserve(m_mercatura_pq_key_locators.size() +
+                    m_mercatura_pq_imported_keys.size());
     for (const auto& entry : m_mercatura_pq_key_locators) {
         scripts.push_back(GetScriptForDestination(WitnessV2MercaturaPQ{
             uint256{std::span<const unsigned char>{entry.first}}}));
+    }
+    for (const auto& [commitment, record] :
+         m_mercatura_pq_imported_keys) {
+        if (m_mercatura_pq_key_locators.contains(commitment)) continue;
+
+        scripts.push_back(GetScriptForDestination(WitnessV2MercaturaPQ{
+            uint256{std::span<const unsigned char>{commitment}}}));
     }
     return scripts;
 }
@@ -5905,6 +6099,138 @@ util::Result<void> CWallet::ExtendMercaturaPQRecoveryRange(
     return {};
 }
 
+
+std::optional<pqportable::SecureBytes>
+CWallet::ExportMercaturaPQPrivateKey(
+    const MercaturaPQKeyCommitment& commitment) const
+{
+    LOCK(cs_wallet);
+
+    if (IsLocked() ||
+        IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) ||
+        IsWalletFlagSet(WALLET_FLAG_EXTERNAL_SIGNER)) {
+        return std::nullopt;
+    }
+
+    const auto seed = ResolveMercaturaPQChildSeed(commitment);
+
+    if (!seed || !VerifyImportedPQSeed(*seed, commitment)) {
+        return std::nullopt;
+    }
+
+    pqportable::PrivateKeyMetadata metadata;
+    const auto& genesis = Params().GetConsensus().hashGenesisBlock;
+    std::copy(genesis.begin(), genesis.end(), metadata.genesis.begin());
+    metadata.commitment = commitment;
+
+    return pqportable::EncodePrivateKey(
+        metadata,
+        std::span<const unsigned char, 32>{seed->data(), 32});
+}
+
+util::Result<void> CWallet::ImportMercaturaPQPrivateKey(
+    std::span<const unsigned char> record)
+{
+    LOCK(cs_wallet);
+
+    WalletRescanReserver reservation(*this);
+
+    if (!reservation.reserve()) {
+        return util::Error{
+            Untranslated("Cannot import PQ keys during a wallet rescan.")};
+    }
+
+    if (!HasMercaturaPQState() ||
+        IsWalletFlagSet(WALLET_FLAG_BLANK_WALLET) ||
+        IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) ||
+        IsWalletFlagSet(WALLET_FLAG_EXTERNAL_SIGNER)) {
+        return util::Error{
+            Untranslated("Individual PQ import requires an initialized native PQ wallet.")};
+    }
+
+    if (IsLocked()) {
+        return util::Error{
+            Untranslated("Wallet must be unlocked to import a PQ key.")};
+    }
+
+    if (m_mercatura_pq_imported_keys.size() >=
+            MAX_MERCATURA_PQ_IMPORTED_KEYS) {
+        return util::Error{
+            Untranslated("Imported PQ key limit reached.")};
+    }
+
+    pqportable::GenesisBytes genesis_bytes{};
+    const auto& genesis = Params().GetConsensus().hashGenesisBlock;
+    std::copy(genesis.begin(), genesis.end(), genesis_bytes.begin());
+
+    auto decoded = pqportable::DecodePrivateKey(record, genesis_bytes);
+
+    if (!decoded ||
+        !VerifyImportedPQSeed(decoded->seed,
+                              decoded->metadata.commitment)) {
+        return util::Error{
+            Untranslated("Invalid native PQ private key recovery record.")};
+    }
+
+    const auto& commitment = decoded->metadata.commitment;
+
+    if (HasMercaturaPQStandardKey(commitment)) {
+        return util::Error{
+            Untranslated("Native PQ private key is already owned by this wallet.")};
+    }
+
+    MercaturaPQImportedKey imported;
+
+    if (HasEncryptionKeys()) {
+        if (!EncryptImportedPQKey(
+                vMasterKey, commitment, decoded->seed, imported)) {
+            return util::Error{
+                Untranslated("Imported native PQ key encryption failed.")};
+        }
+    } else {
+        imported.material = std::move(decoded->seed);
+    }
+
+    // Allocate the publication node before opening the transaction.
+    decltype(m_mercatura_pq_imported_keys) staged;
+    staged.emplace(commitment, std::move(imported));
+
+    const uint64_t flags =
+        GetWalletFlags() |
+        WALLET_FLAG_PQ_IMPORTED_KEYS |
+        WALLET_FLAG_PQ_RECOVERY_PENDING;
+
+    WalletBatch batch{GetDatabase()};
+
+    if (!batch.TxnBegin()) {
+        return util::Error{
+            Untranslated("Could not begin native PQ key import.")};
+    }
+
+    const auto abort = [&]() -> util::Result<void> {
+        batch.TxnAbort();
+        return util::Error{
+            Untranslated("Could not persist imported native PQ key.")};
+    };
+
+    if (!batch.WriteMercaturaPQImportedKey(
+            commitment, staged.begin()->second) ||
+        !batch.WriteMercaturaPQImportedCount(
+            static_cast<uint32_t>(m_mercatura_pq_imported_keys.size() + 1)) ||
+        !batch.WriteWalletFlags(flags) ||
+        !batch.TxnCommit()) {
+        return abort();
+    }
+
+    m_mercatura_pq_imported_keys.merge(staged);
+    m_wallet_flags = flags;
+
+    MarkDirty();
+    NotifyOwnershipChanged();
+
+    return {};
+}
+
 util::Result<void> CWallet::RestoreMercaturaPQSeed(
     std::span<const unsigned char> record)
 {
@@ -5925,6 +6251,7 @@ util::Result<void> CWallet::RestoreMercaturaPQSeed(
         !m_mercatura_pq_master_seed.empty() ||
         m_mercatura_pq_crypted_seed.IsStructurallyValid() ||
         !m_mercatura_pq_key_locators.empty() ||
+        !m_mercatura_pq_imported_keys.empty() ||
         !m_spk_managers.empty() ||
         !mapWallet.empty()) {
         return util::Error{

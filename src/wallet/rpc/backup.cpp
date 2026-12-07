@@ -728,6 +728,172 @@ RPCHelpMan importpqseed()
     };
 }
 
+
+RPCHelpMan exportpqprivkey()
+{
+    return RPCHelpMan{
+        "exportpqprivkey",
+        "\nExport one owned Standard PQ private key to a protected file.\n"
+        "WARNING: The file contains an UNENCRYPTED child seed, "
+        "even when the wallet is encrypted.\n"
+        "Anyone possessing this file can spend funds belonging "
+        "to the corresponding address.\n"
+        "The export does not contain the wallet master seed, "
+        "other private keys or MercaWeave grouped keys.\n"
+        "Existing files are never overwritten.\n",
+        {
+            {"address", RPCArg::Type::STR, RPCArg::Optional::NO,
+                "Owned Standard PQ witness-v2 address"},
+            {"filename", RPCArg::Type::STR, RPCArg::Optional::NO,
+                "Destination protected file path on the RPC server"},
+        },
+        RPCResult{
+            RPCResult::Type::OBJ, "", "",
+            {
+                {RPCResult::Type::BOOL, "exported",
+                    "Whether the export succeeded"},
+            }
+        },
+        RPCExamples{
+            HelpExampleCli("exportpqprivkey",
+                "\"address\" \"/secure/backup.pqkey\"")
+        },
+        [&](const RPCHelpMan& self,
+            const JSONRPCRequest& request) -> UniValue
+        {
+            const auto pwallet = GetWalletForJSONRPCRequest(request);
+            if (!pwallet) return UniValue::VNULL;
+
+            if (request.params[1].get_str().find('\0') !=
+                std::string::npos) {
+                throw JSONRPCError(
+                    RPC_INVALID_PARAMETER,
+                    "Portable recovery filename contains a NUL character.");
+            }
+
+            const auto destination =
+                DecodeDestination(request.params[0].get_str());
+
+            const auto* pq =
+                std::get_if<WitnessV2MercaturaPQ>(&destination);
+
+            if (!pq) {
+                throw JSONRPCError(
+                    RPC_INVALID_ADDRESS_OR_KEY,
+                    "A valid Standard PQ address is required.");
+            }
+
+            MercaturaPQKeyCommitment commitment{};
+            std::copy(pq->begin(), pq->end(), commitment.begin());
+
+            const auto record = [&]() {
+                LOCK(pwallet->cs_wallet);
+                EnsureWalletIsUnlocked(*pwallet);
+                return pwallet->ExportMercaturaPQPrivateKey(commitment);
+            }();
+
+            if (!record) {
+                throw JSONRPCError(
+                    RPC_WALLET_ERROR,
+                    "Native PQ private key export is unavailable.");
+            }
+
+            const auto result = pqportable::WriteProtectedFile(
+                fs::PathFromString(request.params[1].get_str()),
+                *record);
+
+            if (!result) {
+                throw JSONRPCError(
+                    RPC_WALLET_ERROR,
+                    util::ErrorString(result).original);
+            }
+
+            UniValue response(UniValue::VOBJ);
+            response.pushKV("exported", true);
+            return response;
+        },
+    };
+}
+
+RPCHelpMan importpqprivkey()
+{
+    return RPCHelpMan{
+        "importpqprivkey",
+        "\nImport one independent Standard PQ private key "
+        "from a protected file.\n"
+        "Requires an initialized native PQ wallet. "
+        "Encrypted wallets must be unlocked.\n"
+        "The wallet master seed and deterministic address "
+        "counters are not modified.\n"
+        "Duplicate keys are rejected.\n"
+        "After importing, run rescanblockchain without arguments "
+        "to complete historical recovery.\n"
+        "Spending remains disabled until recovery completes.\n"
+        "Imported private keys are not included in exportpqseed. "
+        "Keep separate protected key backups or a full wallet backup.\n",
+        {
+            {"filename", RPCArg::Type::STR, RPCArg::Optional::NO,
+                "Protected private key file path on the RPC server"},
+        },
+        RPCResult{
+            RPCResult::Type::OBJ, "", "",
+            {
+                {RPCResult::Type::BOOL, "imported",
+                    "Whether the import succeeded"},
+                {RPCResult::Type::BOOL, "pq_recovery_pending",
+                    "Whether historical recovery remains pending"},
+            }
+        },
+        RPCExamples{
+            HelpExampleCli("importpqprivkey",
+                "\"/secure/backup.pqkey\"")
+        },
+        [&](const RPCHelpMan& self,
+            const JSONRPCRequest& request) -> UniValue
+        {
+            const auto pwallet = GetWalletForJSONRPCRequest(request);
+            if (!pwallet) return UniValue::VNULL;
+
+            if (request.params[0].get_str().find('\0') !=
+                std::string::npos) {
+                throw JSONRPCError(
+                    RPC_INVALID_PARAMETER,
+                    "Portable recovery filename contains a NUL character.");
+            }
+
+            const auto record = pqportable::ReadProtectedFile(
+                fs::PathFromString(request.params[0].get_str()),
+                pqportable::PRIVATE_KEY_RECORD_SIZE,
+                pqportable::PRIVATE_KEY_RECORD_SIZE);
+
+            if (!record) {
+                throw JSONRPCError(
+                    RPC_WALLET_ERROR,
+                    util::ErrorString(record).original);
+            }
+
+            LOCK(pwallet->cs_wallet);
+            EnsureWalletIsUnlocked(*pwallet);
+
+            const auto result =
+                pwallet->ImportMercaturaPQPrivateKey(*record);
+
+            if (!result) {
+                throw JSONRPCError(
+                    RPC_WALLET_ERROR,
+                    util::ErrorString(result).original);
+            }
+
+            UniValue response(UniValue::VOBJ);
+            response.pushKV("imported", true);
+            response.pushKV("pq_recovery_pending",
+                            pwallet->PQRecoveryPending());
+
+            return response;
+        },
+    };
+}
+
 RPCHelpMan extendpqrecoveryrange()
 {
     return RPCHelpMan{

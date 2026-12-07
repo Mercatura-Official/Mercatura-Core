@@ -51,6 +51,8 @@ CAmount TxGetCredit(const CWallet& wallet, const CTransaction& tx)
 
 bool ScriptIsChange(const CWallet& wallet, const CScript& script)
 {
+    if (wallet.IsMercaturaPQImportedOnlyScript(script)) return false;
+
     // TODO: fix handling of 'change' outputs. The assumption is that any
     // payment to a script that is ours, but is not in the address book
     // is change. That assumption is likely to break when we implement multisignature

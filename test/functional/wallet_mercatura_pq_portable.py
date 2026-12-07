@@ -22,7 +22,7 @@ class MercaturaPQPortableTest(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 1
         self.setup_clean_chain = True
-        self.extra_args = [["-fallbackfee=0.01"]]
+        self.extra_args = [["-fallbackfee=0.01", "-mercaweaveheight=0"]]
         self.rpc_timeout = 120
 
     def skip_test_if_missing_module(self):
@@ -541,6 +541,686 @@ class MercaturaPQPortableTest(BitcoinTestFramework):
             restored.importpqseed, invalid_filename)
 
         self.log.info("Portable master seed recovery passed")
+
+        self.log.info("Qualifying individual PQ private-key portability")
+
+        individual_address = source.getnewaddress()
+        individual_file = directory / "individual.pqkey"
+
+        assert_equal(
+            source.exportpqprivkey(
+                individual_address, str(individual_file)),
+            {"exported": True})
+
+        individual_record = individual_file.read_bytes()
+        assert_equal(len(individual_record), 160)
+
+        assert_raises_rpc_error(
+            -4, "",
+            source.exportpqprivkey,
+            individual_address, str(individual_file))
+
+        assert_raises_rpc_error(
+            -8, "NUL character",
+            source.exportpqprivkey,
+            individual_address, "invalid\0filename")
+
+        assert_raises_rpc_error(
+            -4, "already owned",
+            source.importpqprivkey, str(individual_file))
+
+        # Use an independent funding wallet with mature coinbase funds.
+        self.log.info("Preparing independent individual-key funding wallet")
+
+        node.createwallet(wallet_name="individual_funder")
+        funder = node.get_wallet_rpc("individual_funder")
+
+        funding_address = funder.getnewaddress()
+        self.mine(funding_address, 101)
+
+        funding_balance = funder.getbalance()
+
+        self.log.info(
+            f"Individual-key funding balance: {funding_balance} MCA")
+
+        assert funding_balance >= Decimal("3.00")
+
+        # Fund the address before either target wallet imports its key.
+        funding_txid = funder.sendtoaddress(
+            individual_address, Decimal("2.00"))
+
+        self.mine(mining_address, 1)
+
+        # Construct an authenticated but incorrect commitment.
+        # This must fail even though the record's MAC is valid.
+        import hmac
+
+        malformed = bytearray(individual_record)
+        malformed[48] ^= 1
+
+        auth_key = hmac.digest(
+            bytes(malformed[80:112]),
+            b"Mercatura/PQPortable/PrivateKey/v1" +
+            bytes(malformed[12:44]),
+            "sha3_384")
+
+        malformed[112:160] = hmac.digest(
+            auth_key, bytes(malformed[:112]), "sha3_384")
+
+        malformed_file = directory / "incorrect-commitment.pqkey"
+        malformed_file.write_bytes(malformed)
+
+        if os.name != "nt":
+            malformed_file.chmod(0o600)
+        else:
+            subprocess.check_call([
+                "icacls", str(malformed_file),
+                "/inheritance:r",
+                "/grant:r", f"*{owner_sid}:F",
+            ])
+
+        for encrypted_import in (False, True):
+            name = (
+                "individual_encrypted" if encrypted_import
+                else "individual_plain"
+            )
+
+            passphrase = "individual-test-passphrase"
+
+            if encrypted_import:
+                node.createwallet(
+                    wallet_name=name, passphrase=passphrase)
+            else:
+                node.createwallet(wallet_name=name)
+
+            target = node.get_wallet_rpc(name)
+
+            if encrypted_import:
+                assert_raises_rpc_error(
+                    -13, "",
+                    target.importpqprivkey, str(individual_file))
+
+                target.walletpassphrase(passphrase, 600)
+
+            assert_equal(
+                target.getaddressinfo(individual_address)["ismine"],
+                False)
+
+            assert_raises_rpc_error(
+                -4, "Invalid native PQ private key recovery record",
+                target.importpqprivkey, str(malformed_file))
+
+            assert_equal(
+                target.getaddressinfo(individual_address)["ismine"],
+                False)
+
+            master_before = directory / f"{name}-before.pqseed"
+            master_after = directory / f"{name}-after.pqseed"
+
+            target.exportpqseed(str(master_before))
+
+            assert_equal(
+                target.importpqprivkey(str(individual_file)),
+                {"imported": True, "pq_recovery_pending": True})
+
+            target.exportpqseed(str(master_after))
+
+            assert_equal(
+                master_before.read_bytes(),
+                master_after.read_bytes())
+
+            assert_equal(
+                target.getaddressinfo(individual_address)["ismine"],
+                True)
+
+            assert_raises_rpc_error(
+                -4, "already owned",
+                target.importpqprivkey, str(individual_file))
+
+            assert_raises_rpc_error(
+                -4, "",
+                target.getbalance)
+
+            # Recovery-pending state must survive unloading.
+            node.unloadwallet(name)
+            node.loadwallet(name)
+
+            target = node.get_wallet_rpc(name)
+
+            assert_equal(
+                target.getaddressinfo(individual_address)["ismine"],
+                True)
+
+            assert_raises_rpc_error(
+                -4, "",
+                target.getbalance)
+
+            if encrypted_import:
+                self.log.info(
+                    "Verifying encrypted recovery requires unlock")
+
+                assert_raises_rpc_error(
+                    -13, "walletpassphrase",
+                    target.rescanblockchain)
+
+                assert_equal(
+                    target.getwalletinfo()["pq_recovery_pending"],
+                    True)
+
+                target.walletpassphrase(passphrase, 600)
+
+            target.rescanblockchain()
+
+            assert_equal(
+                target.getwalletinfo()["pq_recovery_pending"],
+                False)
+
+            assert_equal(
+                target.getreceivedbyaddress(individual_address),
+                Decimal("2.00"))
+
+            assert_equal(target.getbalance(), Decimal("2.00"))
+
+            if encrypted_import:
+                target.walletpassphrase(passphrase, 600)
+
+            exported = directory / f"{name}-exported.pqkey"
+
+            assert_equal(
+                target.exportpqprivkey(
+                    individual_address, str(exported)),
+                {"exported": True})
+
+            assert_equal(exported.read_bytes(), individual_record)
+
+            coins = [
+                coin for coin in target.listunspent()
+                if coin["txid"] == funding_txid
+            ]
+
+            assert_equal(len(coins), 1)
+
+            coin = coins[0]
+            spend_destination = recipient.getnewaddress()
+
+            inputs = [{
+                "txid": coin["txid"],
+                "vout": coin["vout"],
+            }]
+
+            outputs = {
+                spend_destination: Decimal("1.90"),
+            }
+
+            # Exercise ordinary raw signing.
+            raw = node.createrawtransaction(inputs, outputs)
+            signed = target.signrawtransactionwithwallet(raw)
+
+            assert_equal(signed["complete"], True)
+
+            decoded = node.decoderawtransaction(signed["hex"])
+            witness = decoded["vin"][0]["txinwitness"]
+
+            assert_equal(len(witness), 2)
+            assert_equal(len(bytes.fromhex(witness[0])), 3309)
+            assert_equal(len(bytes.fromhex(witness[1])), 1952)
+
+            # Exercise the separate Standard PQ PSBT signing path.
+            psbt = node.createpsbt(inputs, outputs)
+
+            processed = target.walletprocesspsbt(psbt)
+
+            assert_equal(processed["complete"], True)
+
+            finalized = node.finalizepsbt(processed["psbt"])
+            assert_equal(finalized["complete"], True)
+
+            if encrypted_import:
+                target.walletlock()
+
+                assert_raises_rpc_error(
+                    -13, "",
+                    target.exportpqprivkey,
+                    individual_address,
+                    str(directory / "locked-export.pqkey"))
+
+                # Both independent wallets have now demonstrated
+                # signing capability. Broadcast only one spend.
+                spend_txid = node.sendrawtransaction(finalized["hex"])
+                self.mine(mining_address, 1)
+
+                assert_equal(
+                    target.gettransaction(spend_txid)["confirmations"],
+                    1)
+
+                assert_equal(target.getbalance(), Decimal("0.00"))
+
+        self.log.info("Individual PQ private-key portability passed")
+
+        # ============================================================
+        # Mixed imported Standard PQ and MercaWeave authorization
+        # ============================================================
+
+        self.log.info("Qualifying mixed imported PQ and MercaWeave signing")
+
+        node.createwallet(wallet_name="individual_mixed")
+        mixed_wallet = node.get_wallet_rpc("individual_mixed")
+
+        mixed_address = source.getnewaddress()
+        mixed_file = directory / "mixed-imported.pqkey"
+
+        source.exportpqprivkey(mixed_address, str(mixed_file))
+
+        group0 = mixed_wallet.getnewmercaweaveaddress("mixed group zero")
+        group1 = mixed_wallet.getnewmercaweaveaddress("mixed group one")
+
+        assert_equal(
+            mixed_wallet.getaddressinfo(group0)["pq_group_index"],
+            mixed_wallet.getaddressinfo(group1)["pq_group_index"])
+
+        mixed_funding = funder.sendmany("", {
+            mixed_address: Decimal("2.00"),
+            group0: Decimal("2.00"),
+            group1: Decimal("2.00"),
+        })
+
+        self.mine(mining_address, 1)
+
+        mixed_wallet.importpqprivkey(str(mixed_file))
+        mixed_wallet.rescanblockchain()
+
+        self.wait_until(
+            lambda: not mixed_wallet.getwalletinfo()[
+                "pq_group_catchup_pending"])
+
+        assert_equal(mixed_wallet.getbalance(), Decimal("6.00"))
+
+        mixed_coins = {
+            coin["address"]: coin
+            for coin in mixed_wallet.listunspent()
+            if coin["txid"] == mixed_funding
+        }
+
+        assert_equal(
+            set(mixed_coins),
+            {mixed_address, group0, group1})
+
+        mixed_inputs = [
+            {
+                "txid": mixed_coins[address]["txid"],
+                "vout": mixed_coins[address]["vout"],
+            }
+            for address in (mixed_address, group0, group1)
+        ]
+
+        mixed_outputs = {
+            recipient.getnewaddress(): Decimal("5.60"),
+        }
+
+        raw = node.createrawtransaction(
+            mixed_inputs, mixed_outputs)
+
+        signed = mixed_wallet.signrawtransactionwithwallet(raw)
+        assert_equal(signed["complete"], True)
+
+        assert_equal(
+            node.testmempoolaccept([signed["hex"]])[0]["allowed"],
+            True)
+
+        psbt = node.createpsbt(mixed_inputs, mixed_outputs)
+        processed = mixed_wallet.walletprocesspsbt(psbt)
+        assert_equal(processed["complete"], True)
+
+        finalized = node.finalizepsbt(processed["psbt"])
+        assert_equal(finalized["complete"], True)
+
+        decoded = node.decoderawtransaction(finalized["hex"])
+
+        stacks = [
+            [bytes.fromhex(item) for item in vin["txinwitness"]]
+            for vin in decoded["vin"]
+        ]
+
+        assert_equal(
+            [len(item) for item in stacks[0]],
+            [3309, 1952])
+
+        assert_equal(
+            sorted(len(stack) for stack in stacks),
+            [2, 2, 3])
+
+        assert any(
+            len(stack) == 2 and len(stack[1]) == 4
+            for stack in stacks)
+
+        assert_equal(
+            node.testmempoolaccept([finalized["hex"]])[0]["allowed"],
+            True)
+
+        mixed_txid = node.sendrawtransaction(finalized["hex"])
+        self.mine(mining_address, 1)
+
+        assert_equal(
+            mixed_wallet.gettransaction(mixed_txid)["confirmations"],
+            1)
+
+        assert_equal(mixed_wallet.getbalance(), Decimal("0.00"))
+
+        self.log.info("Mixed imported PQ and MercaWeave signing passed")
+
+        # ============================================================
+        # Independent imported keys overlapping deterministic recovery
+        # ============================================================
+
+        self.log.info("Qualifying deterministic and imported key overlap")
+
+        node.createwallet(wallet_name="individual_overlap_source")
+        overlap_source = node.get_wallet_rpc(
+            "individual_overlap_source")
+
+        overlap_seed = directory / "overlap-master.pqseed"
+        overlap_source.exportpqseed(str(overlap_seed))
+
+        initial_seed_record = overlap_seed.read_bytes()
+
+        initial_external = int.from_bytes(
+            initial_seed_record[56:60], "little")
+
+        initial_internal = int.from_bytes(
+            initial_seed_record[60:64], "little")
+
+        overlap_addresses = [
+            overlap_source.getnewaddress(),
+            overlap_source.getnewaddress(),
+        ]
+
+        overlap_files = []
+
+        for i, address in enumerate(overlap_addresses):
+            filename = directory / f"overlap-{i}.pqkey"
+            overlap_source.exportpqprivkey(address, str(filename))
+            overlap_files.append(filename)
+
+        overlap_funding = funder.sendmany("", {
+            address: Decimal("2.00")
+            for address in overlap_addresses
+        })
+
+        self.mine(mining_address, 1)
+
+        node.createwallet(
+            wallet_name="individual_overlap_target", blank=True)
+
+        overlap = node.get_wallet_rpc("individual_overlap_target")
+
+        overlap.importpqseed(str(overlap_seed))
+
+        for filename in overlap_files:
+            overlap.importpqprivkey(str(filename))
+
+        overlap.rescanblockchain()
+
+        assert_equal(overlap.getbalance(), Decimal("4.00"))
+
+        # Recover the first imported key through deterministic extension.
+        overlap.extendpqrecoveryrange(
+            initial_external + 1, initial_internal)
+
+        overlap.rescanblockchain()
+
+        assert_equal(overlap.getbalance(), Decimal("4.00"))
+
+        # Recover the second imported key through ordinary generation.
+        assert_equal(
+            overlap.getnewaddress(),
+            overlap_addresses[1])
+
+        assert_equal(overlap.getbalance(), Decimal("4.00"))
+
+        coins = [
+            coin for coin in overlap.listunspent()
+            if coin["txid"] == overlap_funding
+        ]
+
+        assert_equal(len(coins), 2)
+
+        assert_equal(
+            len({(coin["txid"], coin["vout"]) for coin in coins}),
+            2)
+
+        node.unloadwallet("individual_overlap_target")
+        node.loadwallet("individual_overlap_target")
+
+        overlap = node.get_wallet_rpc("individual_overlap_target")
+
+        assert_equal(overlap.getbalance(), Decimal("4.00"))
+
+        for i, address in enumerate(overlap_addresses):
+            exported = directory / f"overlap-reexport-{i}.pqkey"
+
+            overlap.exportpqprivkey(address, str(exported))
+
+            assert_equal(
+                exported.read_bytes(),
+                overlap_files[i].read_bytes())
+
+        assert_equal(
+            overlap.getnewaddress(),
+            overlap_source.getnewaddress())
+
+        self.log.info("Deterministic and imported key overlap passed")
+
+        # ============================================================
+        # Imported key database persistence and corruption rejection
+        # ============================================================
+
+        self.log.info("Qualifying imported key database protection")
+
+        import sqlite3
+        import shutil
+        from contextlib import closing
+        from test_framework.authproxy import JSONRPCException
+
+        key_type = b"mercaturapqimportedkey"
+        count_type = b"mercaturapqimportedcount"
+
+        key_prefix = bytes([len(key_type)]) + key_type
+        count_key = bytes([len(count_type)]) + count_type
+
+        child_seed = individual_record[80:112]
+        commitment = individual_record[48:80]
+
+        plain_wallet = node.get_wallet_rpc("individual_plain")
+        encrypted_wallet = node.get_wallet_rpc("individual_encrypted")
+
+        plain_backup = directory / "individual-plain.sqlite"
+        encrypted_backup = directory / "individual-encrypted.sqlite"
+
+        plain_wallet.backupwallet(str(plain_backup))
+        encrypted_wallet.backupwallet(str(encrypted_backup))
+
+        def inspect_imported_record(filename, encrypted):
+            with closing(sqlite3.connect(filename)) as db:
+                rows = db.execute(
+                    "SELECT key, value FROM main").fetchall()
+
+            records = [
+                (key, value) for key, value in rows
+                if key.startswith(key_prefix)
+            ]
+
+            assert_equal(len(records), 1)
+
+            key, value = records[0]
+
+            assert_equal(key, key_prefix + commitment)
+
+            assert_equal(
+                int.from_bytes(value[:4], "little"), 1)
+
+            assert_equal(value[4], int(encrypted))
+
+            material_size = 48 if encrypted else 32
+
+            assert_equal(value[5], material_size)
+            assert_equal(len(value), 6 + material_size)
+
+            counts = [
+                value for key, value in rows
+                if key == count_key
+            ]
+
+            assert_equal(counts, [b"\x01\x00\x00\x00"])
+
+            if encrypted:
+                assert all(
+                    child_seed not in value
+                    for _, value in rows
+                ), "Plaintext imported child seed found in encrypted database"
+            else:
+                assert_equal(value[6:], child_seed)
+
+            return key
+
+        plain_key = inspect_imported_record(
+            plain_backup, False)
+
+        encrypted_key = inspect_imported_record(
+            encrypted_backup, True)
+
+        # Also inspect a wallet encrypted after plaintext import.
+        plain_wallet.encryptwallet("individual-transition-passphrase")
+
+        transition_backup = directory / "individual-transition.sqlite"
+
+        plain_wallet.backupwallet(str(transition_backup))
+
+        inspect_imported_record(transition_backup, True)
+
+        plain_wallet.walletpassphrase(
+            "individual-transition-passphrase", 600)
+
+        transition_export = directory / "transition-reexport.pqkey"
+
+        plain_wallet.exportpqprivkey(
+            individual_address, str(transition_export))
+
+        assert_equal(
+            transition_export.read_bytes(),
+            individual_record)
+
+        plain_wallet.walletlock()
+
+        self.log.info("Encrypted database record protection passed")
+
+        # Corrupt only disposable copies of closed backup databases.
+        # Never modify a loaded wallet database.
+
+        def corrupt_copy(name, backup, operation):
+            path = node.wallets_path / name
+            path.mkdir()
+
+            filename = path / "wallet.dat"
+            shutil.copyfile(backup, filename)
+
+            with closing(sqlite3.connect(filename)) as db, db:
+                operation(db)
+
+        def flip_byte(db, key, offset):
+            row = db.execute(
+                "SELECT value FROM main WHERE key=?", (key,)
+            ).fetchone()
+
+            assert row is not None
+
+            value = bytearray(row[0])
+            value[offset] ^= 1
+
+            db.execute(
+                "UPDATE main SET value=? WHERE key=?",
+                (bytes(value), key))
+
+        corruption_cases = (
+            (
+                "missing-key",
+                lambda db: db.execute(
+                    "DELETE FROM main WHERE key=?", (plain_key,))
+            ),
+            (
+                "missing-count",
+                lambda db: db.execute(
+                    "DELETE FROM main WHERE key=?", (count_key,))
+            ),
+            (
+                "incorrect-count",
+                lambda db: db.execute(
+                    "UPDATE main SET value=? WHERE key=?",
+                    (b"\x02\x00\x00\x00", count_key))
+            ),
+            (
+                "invalid-version",
+                lambda db: flip_byte(db, plain_key, 0)
+            ),
+            (
+                "invalid-seed",
+                lambda db: flip_byte(db, plain_key, 6)
+            ),
+            (
+                "invalid-encryption-state",
+                lambda db: flip_byte(db, plain_key, 4)
+            ),
+        )
+
+        for case, operation in corruption_cases:
+            name = f"individual-corrupt-{case}"
+
+            corrupt_copy(name, plain_backup, operation)
+
+            assert_raises_rpc_error(
+                -4, "Wallet loading failed",
+                node.loadwallet, name)
+
+            assert name not in node.listwallets()
+
+            self.log.info(f"Rejected imported-key corruption: {case}")
+
+        # Ciphertext corruption is authenticated when unlocking.
+        name = "individual-corrupt-ciphertext"
+
+        corrupt_copy(
+            name, encrypted_backup,
+            lambda db: flip_byte(db, encrypted_key, 6))
+
+        node.loadwallet(name)
+        corrupted = node.get_wallet_rpc(name)
+
+        assert_equal(
+            corrupted.getwalletinfo()["unlocked_until"], 0)
+
+        try:
+            corrupted.walletpassphrase(
+                "individual-test-passphrase", 600)
+        except JSONRPCException as error:
+            assert error.error["code"] in (-14, -4), error.error
+        else:
+            raise AssertionError(
+                "Corrupted imported ciphertext allowed wallet unlock")
+
+        assert_equal(
+            corrupted.getwalletinfo()["unlocked_until"], 0)
+
+        assert_raises_rpc_error(
+            -13, "",
+            corrupted.exportpqprivkey,
+            individual_address,
+            str(directory / "corrupt-ciphertext-export.pqkey"))
+
+        node.unloadwallet(name)
+
+        self.log.info("Imported key database corruption rejection passed")
+        self.log.info("Extended individual PQ security qualification passed")
+
+
 
 
 if __name__ == "__main__":

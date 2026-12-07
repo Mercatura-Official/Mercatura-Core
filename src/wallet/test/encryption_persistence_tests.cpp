@@ -1650,5 +1650,328 @@ BOOST_FIXTURE_TEST_CASE(portable_seed_extension_atomic_failures, AddressBookSetu
     }
 }
 
+
+BOOST_AUTO_TEST_CASE(native_individual_pq_key_atomic_import)
+{
+    CWallet source(
+        m_node.chain.get(),
+        "individual-pq-source",
+        OpenEncryptionDatabase(m_path_root / "individual-pq-source"));
+
+    {
+        LOCK(source.cs_wallet);
+        source.SetWalletFlag(
+            WALLET_FLAG_DESCRIPTORS |
+            WALLET_FLAG_LAST_HARDENED_XPUB_CACHED);
+
+        BOOST_REQUIRE(source.InitializeMercaturaPQWallet());
+    }
+
+    const auto destination =
+        source.GetNewMercaturaPQDestination(false);
+
+    BOOST_REQUIRE(destination);
+
+    const auto* pq =
+        std::get_if<WitnessV2MercaturaPQ>(&*destination);
+
+    BOOST_REQUIRE(pq);
+
+    MercaturaPQKeyCommitment commitment{};
+    std::copy(pq->begin(), pq->end(), commitment.begin());
+
+    const auto record =
+        source.ExportMercaturaPQPrivateKey(commitment);
+
+    BOOST_REQUIRE(record);
+
+    BOOST_CHECK_EQUAL(
+        record->size(), pqportable::PRIVATE_KEY_RECORD_SIZE);
+
+    // An existing deterministic key must not become an imported key.
+    BOOST_CHECK(!source.ImportMercaturaPQPrivateKey(*record));
+
+    const auto script = GetScriptForDestination(*destination);
+
+    const std::vector<std::pair<EncryptionFault, std::string>> faults{
+        {EncryptionFault::MAKE_BATCH_THROW, {}},
+        {EncryptionFault::BEGIN, {}},
+        {EncryptionFault::BEGIN_THROW, {}},
+        {EncryptionFault::WRITE, DBKeys::MERCATURA_PQ_IMPORTED_KEY},
+        {EncryptionFault::WRITE_THROW, DBKeys::MERCATURA_PQ_IMPORTED_KEY},
+        {EncryptionFault::WRITE, DBKeys::MERCATURA_PQ_IMPORTED_COUNT},
+        {EncryptionFault::WRITE_THROW, DBKeys::MERCATURA_PQ_IMPORTED_COUNT},
+        {EncryptionFault::WRITE, DBKeys::FLAGS},
+        {EncryptionFault::WRITE_THROW, DBKeys::FLAGS},
+        {EncryptionFault::COMMIT, {}},
+        {EncryptionFault::COMMIT_THROW, {}},
+        {EncryptionFault::ABORT_THROW, DBKeys::MERCATURA_PQ_IMPORTED_KEY},
+    };
+
+    for (const bool encrypted : {false, true}) {
+        for (size_t i = 0; i < faults.size(); ++i) {
+            const auto path = m_path_root /
+                fs::u8path(strprintf(
+                    "individual-pq-fault-%d-%d", encrypted, i));
+
+            auto database = std::make_unique<EncryptionFaultDatabase>(
+                OpenEncryptionDatabase(path));
+
+            auto& control = database->control;
+
+            auto target = std::make_unique<CWallet>(
+                m_node.chain.get(),
+                "individual-pq-target",
+                std::move(database));
+
+            {
+                LOCK(target->cs_wallet);
+
+                target->SetWalletFlag(
+                    WALLET_FLAG_DESCRIPTORS |
+                    WALLET_FLAG_LAST_HARDENED_XPUB_CACHED);
+
+                BOOST_REQUIRE(target->InitializeMercaturaPQWallet());
+
+                if (encrypted) {
+                    BOOST_REQUIRE(target->EncryptWallet(OLD_PASSPHRASE));
+                    BOOST_REQUIRE(target->Unlock(OLD_PASSPHRASE));
+                }
+
+                const auto state = target->GetMercaturaPQState();
+                const auto master_before = target->ExportMercaturaPQSeed();
+
+                BOOST_REQUIRE(master_before);
+
+                const auto before = LogicalRecords(*target);
+
+                BOOST_CHECK(!target->IsMine(script));
+                BOOST_CHECK(!target->HasMercaturaPQStandardKey(commitment));
+
+                control.fault = faults[i].first;
+                control.record = faults[i].second;
+
+                const bool throws =
+                    control.fault == EncryptionFault::MAKE_BATCH_THROW ||
+                    control.fault == EncryptionFault::BEGIN_THROW ||
+                    control.fault == EncryptionFault::WRITE_THROW ||
+                    control.fault == EncryptionFault::COMMIT_THROW ||
+                    control.fault == EncryptionFault::ABORT_THROW;
+
+                if (throws) {
+                    BOOST_CHECK_THROW(
+                        target->ImportMercaturaPQPrivateKey(*record),
+                        std::runtime_error);
+                } else {
+                    BOOST_CHECK(
+                        !target->ImportMercaturaPQPrivateKey(*record));
+                }
+
+                BOOST_CHECK_EQUAL(control.hits, 1U);
+                BOOST_CHECK(LogicalRecords(*target) == before);
+                BOOST_CHECK(!target->PQRecoveryPending());
+                BOOST_CHECK(!target->IsMine(script));
+                BOOST_CHECK_EQUAL(
+                    target->GetMercaturaPQImportedKeyCount(), 0U);
+
+                BOOST_CHECK(!target->IsWalletFlagSet(
+                    WALLET_FLAG_PQ_IMPORTED_KEYS));
+
+                // A failed transaction must not prevent a valid retry.
+                BOOST_REQUIRE(
+                    target->ImportMercaturaPQPrivateKey(*record));
+
+                BOOST_CHECK(target->PQRecoveryPending());
+                BOOST_CHECK(target->IsMine(script));
+                BOOST_CHECK(target->HasMercaturaPQStandardKey(commitment));
+
+                // Imported ownership is not deterministic authentication.
+                BOOST_CHECK(!target->HasMercaturaPQKeyCommitment(commitment));
+                BOOST_CHECK(!target->GetMercaturaPQKeyLocator(commitment));
+
+                BOOST_CHECK_EQUAL(
+                    target->GetMercaturaPQImportedKeyCount(), 1U);
+
+                BOOST_CHECK(target->GetMercaturaPQState() == state);
+
+                const auto master_after =
+                    target->ExportMercaturaPQSeed();
+
+                BOOST_REQUIRE(master_after);
+                BOOST_CHECK(*master_after == *master_before);
+
+                const auto exported =
+                    target->ExportMercaturaPQPrivateKey(commitment);
+
+                BOOST_REQUIRE(exported);
+                BOOST_CHECK(*exported == *record);
+
+                const auto after = LogicalRecords(*target);
+
+                BOOST_CHECK(
+                    !target->ImportMercaturaPQPrivateKey(*record));
+
+                BOOST_CHECK(LogicalRecords(*target) == after);
+
+                if (encrypted) {
+                    BOOST_REQUIRE(target->Lock());
+
+                    BOOST_CHECK(target->IsMine(script));
+                    BOOST_CHECK(
+                        !target->ExportMercaturaPQPrivateKey(commitment));
+
+                    BOOST_REQUIRE(target->Unlock(OLD_PASSPHRASE));
+                }
+            }
+
+            target.reset();
+
+            CWallet reloaded(
+                m_node.chain.get(),
+                "individual-pq-reloaded",
+                OpenEncryptionDatabase(path));
+
+            bilingual_str error;
+            std::vector<bilingual_str> warnings;
+
+            BOOST_REQUIRE(
+                reloaded.PopulateWalletFromDB(error, warnings) ==
+                DBErrors::LOAD_OK);
+
+            LOCK(reloaded.cs_wallet);
+
+            BOOST_CHECK(reloaded.PQRecoveryPending());
+            BOOST_CHECK(reloaded.IsMine(script));
+
+            BOOST_CHECK_EQUAL(
+                reloaded.GetMercaturaPQImportedKeyCount(), 1U);
+
+            BOOST_CHECK(!reloaded.GetMercaturaPQKeyLocator(commitment));
+
+            if (encrypted) {
+                BOOST_CHECK(reloaded.IsLocked());
+
+                BOOST_CHECK(
+                    !reloaded.ExportMercaturaPQPrivateKey(commitment));
+
+                BOOST_REQUIRE(reloaded.Unlock(OLD_PASSPHRASE));
+            }
+
+            const auto exported =
+                reloaded.ExportMercaturaPQPrivateKey(commitment);
+
+            BOOST_REQUIRE(exported);
+            BOOST_CHECK(*exported == *record);
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(native_individual_pq_key_encryption_transition)
+{
+    const auto path = m_path_root / "individual-pq-encryption";
+
+    MercaturaPQKeyCommitment commitment{};
+    pqportable::SecureBytes portable_record;
+
+    {
+        CWallet target(
+            m_node.chain.get(),
+            "individual-pq-encryption",
+            OpenEncryptionDatabase(path));
+
+        LOCK(target.cs_wallet);
+
+        target.SetWalletFlag(
+            WALLET_FLAG_DESCRIPTORS |
+            WALLET_FLAG_LAST_HARDENED_XPUB_CACHED);
+
+        BOOST_REQUIRE(target.InitializeMercaturaPQWallet());
+
+        const auto destination =
+            target.GetNewMercaturaPQDestination(false);
+
+        BOOST_REQUIRE(destination);
+
+        const auto* pq =
+            std::get_if<WitnessV2MercaturaPQ>(&*destination);
+
+        BOOST_REQUIRE(pq);
+
+        std::copy(pq->begin(), pq->end(), commitment.begin());
+
+        const auto record =
+            target.ExportMercaturaPQPrivateKey(commitment);
+
+        BOOST_REQUIRE(record);
+
+        portable_record = *record;
+    }
+
+    const auto imported_path =
+        m_path_root / "individual-pq-encryption-imported";
+
+    {
+        CWallet target(
+            m_node.chain.get(),
+            "individual-pq-encryption-imported",
+            OpenEncryptionDatabase(imported_path));
+
+        LOCK(target.cs_wallet);
+
+        target.SetWalletFlag(
+            WALLET_FLAG_DESCRIPTORS |
+            WALLET_FLAG_LAST_HARDENED_XPUB_CACHED);
+
+        BOOST_REQUIRE(target.InitializeMercaturaPQWallet());
+
+        BOOST_REQUIRE(
+            target.ImportMercaturaPQPrivateKey(portable_record));
+
+        BOOST_REQUIRE(target.EncryptWallet(OLD_PASSPHRASE));
+        BOOST_CHECK(target.IsLocked());
+
+        BOOST_CHECK(
+            !target.ExportMercaturaPQPrivateKey(commitment));
+
+        BOOST_REQUIRE(target.Unlock(OLD_PASSPHRASE));
+
+        const auto exported =
+            target.ExportMercaturaPQPrivateKey(commitment);
+
+        BOOST_REQUIRE(exported);
+        BOOST_CHECK(*exported == portable_record);
+
+        BOOST_REQUIRE(target.Lock());
+    }
+
+    CWallet reloaded(
+        m_node.chain.get(),
+        "individual-pq-encryption-reloaded",
+        OpenEncryptionDatabase(imported_path));
+
+    bilingual_str error;
+    std::vector<bilingual_str> warnings;
+
+    BOOST_REQUIRE(
+        reloaded.PopulateWalletFromDB(error, warnings) ==
+        DBErrors::LOAD_OK);
+
+    LOCK(reloaded.cs_wallet);
+
+    BOOST_CHECK(reloaded.IsLocked());
+    BOOST_CHECK(reloaded.PQRecoveryPending());
+
+    BOOST_CHECK_EQUAL(
+        reloaded.GetMercaturaPQImportedKeyCount(), 1U);
+
+    BOOST_REQUIRE(reloaded.Unlock(OLD_PASSPHRASE));
+
+    const auto exported =
+        reloaded.ExportMercaturaPQPrivateKey(commitment);
+
+    BOOST_REQUIRE(exported);
+    BOOST_CHECK(*exported == portable_record);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 } // namespace wallet

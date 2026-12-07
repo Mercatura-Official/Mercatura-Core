@@ -64,6 +64,8 @@ enum WalletFlags : uint64_t {
     //! Native PQ ownership has been restored but historical recovery
     //! is incomplete. Older clients must not ignore this state.
     WALLET_FLAG_PQ_RECOVERY_PENDING = (1ULL << 37),
+    //! Independent native PQ private keys require compatible software.
+    WALLET_FLAG_PQ_IMPORTED_KEYS = (1ULL << 38),
 };
 
 //! Get the path of the wallet directory.

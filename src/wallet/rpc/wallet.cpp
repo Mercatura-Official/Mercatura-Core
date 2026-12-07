@@ -981,6 +981,8 @@ RPCHelpMan listdescriptors();
 RPCHelpMan backupwallet();
 RPCHelpMan exportpqseed();
 RPCHelpMan importpqseed();
+RPCHelpMan exportpqprivkey();
+RPCHelpMan importpqprivkey();
 RPCHelpMan extendpqrecoveryrange();
 RPCHelpMan restorewallet();
 
@@ -1033,6 +1035,8 @@ std::span<const CRPCCommand> GetWalletRPCCommands()
         {"wallet", &backupwallet},
         {"wallet", &exportpqseed},
         {"wallet", &importpqseed},
+        {"wallet", &exportpqprivkey},
+        {"wallet", &importpqprivkey},
         {"wallet", &extendpqrecoveryrange},
         {"wallet", &bumpfee},
         {"wallet", &psbtbumpfee},

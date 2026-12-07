@@ -161,7 +161,8 @@ static constexpr uint64_t KNOWN_WALLET_FLAGS =
     |   WALLET_FLAG_DESCRIPTORS
     |   WALLET_FLAG_EXTERNAL_SIGNER
     |   WALLET_FLAG_MERCAWEAVE
-    |   WALLET_FLAG_PQ_RECOVERY_PENDING;
+    |   WALLET_FLAG_PQ_RECOVERY_PENDING
+    |   WALLET_FLAG_PQ_IMPORTED_KEYS;
 
 static constexpr uint64_t MUTABLE_WALLET_FLAGS =
         WALLET_FLAG_AVOID_REUSE;
@@ -175,7 +176,8 @@ static const std::map<WalletFlags, std::string> WALLET_FLAG_TO_STRING{
     {WALLET_FLAG_DESCRIPTORS, "descriptor_wallet"},
     {WALLET_FLAG_EXTERNAL_SIGNER, "external_signer"},
     {WALLET_FLAG_MERCAWEAVE, "mercaweave"},
-    {WALLET_FLAG_PQ_RECOVERY_PENDING, "pq_recovery_pending"}
+    {WALLET_FLAG_PQ_RECOVERY_PENDING, "pq_recovery_pending"},
+    {WALLET_FLAG_PQ_IMPORTED_KEYS, "pq_imported_keys"}
 };
 
 static const std::map<std::string, WalletFlags> STRING_TO_WALLET_FLAG{
@@ -489,6 +491,9 @@ private:
         m_mercatura_pq_key_locators
         GUARDED_BY(cs_wallet);
 
+    std::map<MercaturaPQKeyCommitment, MercaturaPQImportedKey>
+        m_mercatura_pq_imported_keys GUARDED_BY(cs_wallet);
+
     friend class mercaweave::ProductionPathTestAccess;
     std::shared_ptr<const mercaweave::IsolatedExecution> m_group_execution GUARDED_BY(cs_wallet);
     std::optional<PQGroupRecords> m_pq_group_records GUARDED_BY(cs_wallet);
@@ -572,6 +577,33 @@ public:
     bool IsLocked() const override;
     bool Lock();
 
+
+
+    bool HasMercaturaPQStandardKey(
+        const MercaturaPQKeyCommitment& commitment) const
+        EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+
+    size_t GetMercaturaPQImportedKeyCount() const
+        EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+
+    bool IsMercaturaPQImportedOnlyScript(const CScript& script) const
+        EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+
+    std::optional<CKeyingMaterial> ResolveMercaturaPQChildSeed(
+        const MercaturaPQKeyCommitment& commitment) const
+        EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+
+    bool LoadMercaturaPQImportedKey(
+        const MercaturaPQKeyCommitment& commitment,
+        MercaturaPQImportedKey record)
+        EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+
+    [[nodiscard]] std::optional<pqportable::SecureBytes>
+    ExportMercaturaPQPrivateKey(
+        const MercaturaPQKeyCommitment& commitment) const;
+
+    [[nodiscard]] util::Result<void> ImportMercaturaPQPrivateKey(
+        std::span<const unsigned char> record);
 
     bool InitializeMercaturaPQWallet()
         EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);

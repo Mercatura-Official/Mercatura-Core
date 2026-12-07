@@ -98,6 +98,68 @@ struct DecodedSeed {
     std::span<const unsigned char> record,
     const GenesisBytes& expected_genesis);
 
+
+/** Independent native PQ private-key recovery format. */
+inline constexpr std::array<unsigned char, 8> PRIVATE_KEY_MAGIC{
+    'M', 'C', 'A', 'P', 'Q', 'K', 'E', 'Y'
+};
+
+inline constexpr std::string_view PRIVATE_KEY_AUTH_DOMAIN{
+    "Mercatura/PQPortable/PrivateKey/v1"
+};
+
+inline constexpr std::size_t PRIVATE_KEY_MAGIC_OFFSET{0};
+inline constexpr std::size_t PRIVATE_KEY_VERSION_OFFSET{8};
+inline constexpr std::size_t PRIVATE_KEY_GENESIS_OFFSET{12};
+inline constexpr std::size_t PRIVATE_KEY_SCHEME_OFFSET{44};
+inline constexpr std::size_t PRIVATE_KEY_COMMITMENT_OFFSET{48};
+inline constexpr std::size_t PRIVATE_KEY_SECRET_OFFSET{80};
+inline constexpr std::size_t PRIVATE_KEY_MAC_OFFSET{112};
+
+inline constexpr std::size_t PRIVATE_KEY_COMMITMENT_SIZE{32};
+inline constexpr std::size_t PRIVATE_KEY_PAYLOAD_SIZE{112};
+inline constexpr std::size_t PRIVATE_KEY_RECORD_SIZE{160};
+
+static_assert(PRIVATE_KEY_COMMITMENT_OFFSET +
+              PRIVATE_KEY_COMMITMENT_SIZE ==
+              PRIVATE_KEY_SECRET_OFFSET);
+
+static_assert(PRIVATE_KEY_SECRET_OFFSET + SEED_SIZE ==
+              PRIVATE_KEY_MAC_OFFSET);
+
+static_assert(PRIVATE_KEY_MAC_OFFSET ==
+              PRIVATE_KEY_PAYLOAD_SIZE);
+
+static_assert(PRIVATE_KEY_PAYLOAD_SIZE + MAC_SIZE ==
+              PRIVATE_KEY_RECORD_SIZE);
+
+struct PrivateKeyMetadata {
+    GenesisBytes genesis{};
+    std::array<unsigned char, PRIVATE_KEY_COMMITMENT_SIZE>
+        commitment{};
+
+    bool operator==(const PrivateKeyMetadata&) const = default;
+};
+
+struct DecodedPrivateKey {
+    PrivateKeyMetadata metadata;
+    SecureBytes seed;
+};
+
+/** Encode one independent native PQ child seed. */
+[[nodiscard]] SecureBytes EncodePrivateKey(
+    const PrivateKeyMetadata& metadata,
+    std::span<const unsigned char, SEED_SIZE> seed);
+
+/**
+ * Decode and authenticate the portable record.
+ * The wallet must additionally regenerate the public key and
+ * verify its commitment before accepting ownership.
+ */
+[[nodiscard]] std::optional<DecodedPrivateKey> DecodePrivateKey(
+    std::span<const unsigned char> record,
+    const GenesisBytes& expected_genesis);
+
 } // namespace wallet::pqportable
 
 #endif // BITCOIN_WALLET_PQPORTABLE_H
