@@ -729,7 +729,7 @@ BOOST_AUTO_TEST_CASE(grouped_portable_import_atomicity)
 
             if (throws) {
                 BOOST_CHECK_THROW(
-                    target->ImportMercaWeaveRecords(*portable),
+                    (void)target->ImportMercaWeaveRecords(*portable),
                     std::runtime_error);
             } else {
                 BOOST_CHECK(!target->ImportMercaWeaveRecords(*portable));
@@ -745,7 +745,7 @@ BOOST_AUTO_TEST_CASE(grouped_portable_import_atomicity)
 
         if (throws) {
             BOOST_CHECK_THROW(
-                target->ImportMercaWeaveRecords(*portable),
+                (void)target->ImportMercaWeaveRecords(*portable),
                 std::runtime_error);
         } else {
             BOOST_CHECK(!target->ImportMercaWeaveRecords(*portable));
@@ -953,7 +953,7 @@ BOOST_AUTO_TEST_CASE(grouped_portable_import_encrypted_atomicity)
 
             if (throws) {
                 BOOST_CHECK_THROW(
-                    target->ImportMercaWeaveRecords(*portable),
+                    (void)target->ImportMercaWeaveRecords(*portable),
                     std::runtime_error);
             } else {
                 BOOST_CHECK(!target->ImportMercaWeaveRecords(*portable));
@@ -969,7 +969,7 @@ BOOST_AUTO_TEST_CASE(grouped_portable_import_encrypted_atomicity)
 
         if (throws) {
             BOOST_CHECK_THROW(
-                target->ImportMercaWeaveRecords(*portable),
+                (void)target->ImportMercaWeaveRecords(*portable),
                 std::runtime_error);
         } else {
             BOOST_CHECK(!target->ImportMercaWeaveRecords(*portable));

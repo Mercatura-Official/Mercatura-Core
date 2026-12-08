@@ -1313,7 +1313,7 @@ BOOST_FIXTURE_TEST_CASE(portable_seed_restore_atomic_failures, AddressBookSetup)
 
                 if (throws) {
                     BOOST_CHECK_THROW(
-                        target->RestoreMercaturaPQSeed(record),
+                        (void)target->RestoreMercaturaPQSeed(record),
                         std::runtime_error);
                 } else {
                     BOOST_CHECK(!target->RestoreMercaturaPQSeed(record));
@@ -1589,7 +1589,7 @@ BOOST_FIXTURE_TEST_CASE(portable_seed_extension_atomic_failures, AddressBookSetu
 
                 if (throws) {
                     BOOST_CHECK_THROW(
-                        target->ExtendMercaturaPQRecoveryRange(3, 2),
+                        (void)target->ExtendMercaturaPQRecoveryRange(3, 2),
                         std::runtime_error);
                 } else {
                     BOOST_CHECK(
@@ -1760,7 +1760,7 @@ BOOST_AUTO_TEST_CASE(native_individual_pq_key_atomic_import)
 
                 if (throws) {
                     BOOST_CHECK_THROW(
-                        target->ImportMercaturaPQPrivateKey(*record),
+                        (void)target->ImportMercaturaPQPrivateKey(*record),
                         std::runtime_error);
                 } else {
                     BOOST_CHECK(
