@@ -139,7 +139,10 @@ Result Verify(const CMutableTransaction& tx, const std::vector<CTxOut>& spent,
               const B32& genesis, const NonV3Verifier& non_v3 = {});
 B32 Derive(const B32& master, const B32& genesis, uint32_t account, uint8_t purpose,
            uint32_t group, std::optional<uint32_t> address = std::nullopt);
-struct Sizes { size_t total, stripped, witness, weight, fee_bytes; };
+struct Sizes {
+    size_t total, stripped, witness, weight, fee_bytes;
+    int64_t sigop_cost{0};
+};
 Sizes Measure(const CMutableTransaction& tx);
 } // namespace mercaweave
 #endif // BITCOIN_SCRIPT_PQGROUP_H

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 The Mercatura Core developers
 # Distributed under the MIT software license.
-"""Verify native transaction resource reporting across RPC interfaces."""
+"""Verify native transaction resources and contextual wallet fee funding."""
 
 from decimal import Decimal
 
@@ -59,6 +59,53 @@ class MercaturaRPCResourcesTest(BitcoinTestFramework):
         for field in RESOURCE_FIELDS:
             assert_equal(actual[field], expected[field])
             assert_equal(type(actual[field]), int)
+
+    def fund_grouped_transaction(self, node, wallet, utxos, recipient):
+        inputs = [
+            {"txid": u["txid"], "vout": u["vout"]}
+            for u in utxos
+        ]
+        funded = wallet.walletcreatefundedpsbt(
+            inputs, [{recipient: Decimal("1.00")}], 0,
+            {"add_inputs": False, "fee_rate": Decimal("0.001")}
+        )
+        self.log.info(f"Automatically funded grouped fee: {funded['fee']}")
+        signed = wallet.walletprocesspsbt(funded["psbt"])
+        final = node.finalizepsbt(signed["psbt"])
+        assert final["complete"]
+        raw = final["hex"]
+        accepted = node.testmempoolaccept([raw])
+        self.log.info(f"Grouped mempool acceptance: {accepted}")
+        assert accepted[0]["allowed"], accepted
+        fee_size = accepted[0]["fee_size"]
+        expected_fee = Decimal((fee_size + 999) // 1000) / 100
+        assert_equal(funded["fee"], expected_fee)
+        assert_equal(accepted[0]["fees"]["base"], expected_fee)
+        return raw
+
+    def check_funding_case(self, node, wallet, inputs, recipient, amount,
+                           bytes_per_sigop, expected_sigops, label, add_inputs=False):
+        funded = wallet.walletcreatefundedpsbt(
+            inputs, {recipient: amount}, 0,
+            {"add_inputs": add_inputs, "fee_rate": Decimal("0.001")},
+        )
+        signed = wallet.walletprocesspsbt(funded["psbt"])
+        assert_equal(signed["complete"], True)
+        final = node.finalizepsbt(signed["psbt"])
+        assert_equal(final["complete"], True)
+        raw = final["hex"]
+        decoded = node.decoderawtransaction(raw)
+        accepted = node.testmempoolaccept([raw])[0]
+        assert accepted["allowed"], (label, accepted)
+        fee_size = accepted["fee_size"]
+        if expected_sigops is not None:
+            assert_equal(fee_size, max(decoded["size"],
+                         (expected_sigops * bytes_per_sigop + 3) // 4))
+        expected_fee = Decimal((fee_size + 999) // 1000) / 100
+        assert_equal(accepted["fees"]["base"], funded["fee"])
+        self.log.info(f"{label}: fee={funded['fee']}, minimum={expected_fee}, "
+                      f"fee_size={fee_size}, inputs={len(decoded['vin'])}")
+        assert_equal(funded["fee"], expected_fee)
 
     def make_spend(self, node, wallet, utxos, recipient, fee):
         total = sum(u["amount"] for u in utxos)
@@ -185,7 +232,7 @@ class MercaturaRPCResourcesTest(BitcoinTestFramework):
 
         self.log.info("Checking rejected transaction resource boundary")
 
-        utxo = wallet.listunspent()[0]
+        utxo = next(u for u in wallet.listunspent(1) if u["address"] == mining_address and u["amount"] >= Decimal("2.00"))
         rejected_raw = self.make_spend(
             node, wallet, [utxo], recipient, Decimal("0.00")
         )
@@ -215,10 +262,25 @@ class MercaturaRPCResourcesTest(BitcoinTestFramework):
                 f"Checking Standard PQ at bytespersigop={bytes_per_sigop}"
             )
 
-            utxo = wallet.listunspent()[0]
-            raw = self.make_spend(
-                node, wallet, [utxo], recipient, Decimal("0.20")
+            utxo = next(u for u in wallet.listunspent(1) if u["address"] == mining_address and u["amount"] >= Decimal("2.00"))
+            funded = wallet.walletcreatefundedpsbt(
+                [{"txid": utxo["txid"], "vout": utxo["vout"]}],
+                {recipient: Decimal("1.00")},
+                0,
+                {"add_inputs": False, "fee_rate": Decimal("0.001")},
             )
+            self.log.info(f"Automatically funded fee: {funded['fee']}")
+            signed = wallet.walletprocesspsbt(funded["psbt"])
+            assert_equal(signed["complete"], True)
+            finalized = node.finalizepsbt(signed["psbt"])
+            assert_equal(finalized["complete"], True)
+            raw = finalized["hex"]
+            accepted = node.testmempoolaccept([raw])[0]
+            assert accepted["allowed"], accepted
+            fee_size = accepted["fee_size"]
+            expected_fee = Decimal((fee_size + 999) // 1000) / 100
+            assert_equal(funded["fee"], expected_fee)
+            assert_equal(accepted["fees"]["base"], expected_fee)
             self.check_spend(
                 node, wallet, raw, mining_address,
                 bytes_per_sigop, 4,
@@ -286,10 +348,53 @@ class MercaturaRPCResourcesTest(BitcoinTestFramework):
             )
             assert_equal(len(group_utxos), 2)
 
-            raw = self.make_spend(
-                node, wallet, group_utxos,
-                recipient, Decimal("0.20"),
-            )
+            standard = [u for u in wallet.listunspent(1)
+                        if u["address"] == mining_address and u["amount"] >= Decimal("2.00")]
+            assert len(standard) >= 2
+
+            def inputs(utxos):
+                return [{"txid": u["txid"], "vout": u["vout"]} for u in utxos]
+
+            self.check_funding_case(
+                node, wallet, inputs(standard[:2]), recipient,
+                Decimal("1.00"), bytes_per_sigop, 8,
+                "Two Standard PQ inputs")
+
+            self.check_funding_case(
+                node, wallet, inputs(group_utxos + standard[:1]), recipient,
+                Decimal("1.00"), bytes_per_sigop, 10,
+                "Mixed PQ inputs")
+
+            self.check_funding_case(
+                node, wallet, [], recipient,
+                Decimal("1.00"), bytes_per_sigop, None,
+                "Automatic input selection", True)
+
+            override = inputs(standard[:1])
+            override[0]["weight"] = 5432
+
+            self.check_funding_case(
+                node, wallet, override, recipient,
+                Decimal("1.00"), bytes_per_sigop, 4,
+                "Standard PQ weight override")
+
+            single_fee = Decimal("0.06") if bytes_per_sigop == 20 else Decimal("0.10")
+
+            self.check_funding_case(
+                node, wallet, inputs(standard[:1]), recipient,
+                standard[0]["amount"] - single_fee,
+                bytes_per_sigop, 4,
+                "Near-balance Standard PQ")
+
+            group_fee = Decimal("0.06") if bytes_per_sigop == 20 else Decimal("0.15")
+
+            self.check_funding_case(
+                node, wallet, inputs(group_utxos), recipient,
+                sum(u["amount"] for u in group_utxos) - group_fee,
+                bytes_per_sigop, 6,
+                "Near-balance grouped PQ")
+
+            raw = self.fund_grouped_transaction(node, wallet, group_utxos, recipient)
 
             # One grouped signature plus two authorized inputs.
             self.check_spend(

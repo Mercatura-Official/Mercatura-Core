@@ -10,6 +10,9 @@
 #include <random.h>
 #include <consensus/mercaweave.h>
 #include <interfaces/chain.h>
+#include <consensus/consensus.h>
+#include <policy/policy.h>
+#include <policy/settings.h>
 #include <script/pqgroup_psbt.h>
 #include <support/cleanse.h>
 #include <util/strencodings.h>
@@ -663,7 +666,7 @@ std::optional<mercaweave::Sizes> CWallet::EstimatePQGroupTransaction(
     }
     if (!grouped) return {};
     try {
-        mercaweave::Reconstruct(model,spent);
+        const auto mapping = mercaweave::Reconstruct(model,spent);
         auto sizes = mercaweave::Measure(model);
         if (coin_control) {
             for (const auto& input : model.vin) {
@@ -677,6 +680,10 @@ std::optional<mercaweave::Sizes> CWallet::EstimatePQGroupTransaction(
                 }
             }
         }
+        const int64_t sigops = 4 * mapping.groups.size() + mapping.inputs +
+            MERCATURA_PQ_SIGOPS_COST * (spent.size() - mapping.inputs);
+        if (sizes.fee_bytes > static_cast<size_t>(std::numeric_limits<int>::max())) return {};
+        sizes.sigop_cost = sigops;
         return sizes;
     }
     catch (const mercaweave::Failure&) { return {}; }

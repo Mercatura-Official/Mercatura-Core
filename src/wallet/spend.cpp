@@ -7,12 +7,15 @@
 #include <common/messages.h>
 #include <common/system.h>
 #include <consensus/amount.h>
+#include <consensus/consensus.h>
 #include <consensus/validation.h>
 #include <crypto/mercatura_mldsa.h>
 #include <interfaces/chain.h>
 #include <node/types.h>
 #include <numeric>
 #include <policy/policy.h>
+#include <policy/settings.h>
+#include <limits>
 #include <policy/truc_policy.h>
 #include <primitives/transaction.h>
 #include <primitives/transaction_identifier.h>
@@ -94,6 +97,15 @@ static constexpr int64_t MERCATURA_PQ_SIGNED_INPUT_WEIGHT{
     MERCATURA_PQ_BASE_INPUT_SIZE * WITNESS_SCALE_FACTOR +
     MERCATURA_PQ_WITNESS_SIZE
 };
+
+// Fee size is independent of BIP141 weight. Reject values outside the
+// range accepted by CFeeRate rather than narrowing them silently.
+static int ContextualPQFeeSize(int64_t bytes, int64_t sigops)
+{
+    if (bytes < 0 || bytes > std::numeric_limits<int>::max()) return -1;
+    const auto size = GetVirtualTransactionSize(bytes * WITNESS_SCALE_FACTOR, sigops, nBytesPerSigOp);
+    return size <= std::numeric_limits<int>::max() ? static_cast<int>(size) : -1;
+}
 
 static bool IsMercaturaPQOutput(const CTxOut& txout)
 {
@@ -191,7 +203,7 @@ static std::optional<int64_t> MaxInputFeeSize(const Descriptor& desc, const std:
 int CalculateMaximumSignedInputSize(const CTxOut& txout, const COutPoint outpoint, const SigningProvider* provider, bool can_grind_r, const CCoinControl* coin_control)
 {
     if (IsMercaturaPQOutput(txout)) {
-        return MERCATURA_PQ_SIGNED_INPUT_FEE_SIZE;
+        return ContextualPQFeeSize(MERCATURA_PQ_SIGNED_INPUT_FEE_SIZE, MERCATURA_PQ_SIGOPS_COST);
     }
 
     if (!provider) return -1;
@@ -207,7 +219,7 @@ int CalculateMaximumSignedInputSize(const CTxOut& txout, const COutPoint outpoin
 
 int CalculateMaximumSignedInputSize(const CTxOut& txout, const CWallet* wallet, const CCoinControl* coin_control)
 {
-    if (wallet->GetPQGroupRecord(txout.scriptPubKey)) return 41 + 5301;
+    if (wallet->GetPQGroupRecord(txout.scriptPubKey)) return ContextualPQFeeSize(41 + 5301, 5);
     const std::unique_ptr<SigningProvider> provider = wallet->GetSolvingProvider(txout.scriptPubKey);
     return CalculateMaximumSignedInputSize(txout, COutPoint(), provider.get(), wallet->CanGrindR(), coin_control);
 }
@@ -285,7 +297,7 @@ static std::optional<int64_t> GetSignedTxinFeeSize(const CWallet* wallet, const 
 {
     std::optional<int64_t> weight;
     if (coin_control && (weight = coin_control->GetInputWeight(txin.prevout))) {
-        return weight.value();
+        return IsMercaturaPQOutput(txo) ? std::max(*weight, MERCATURA_PQ_SIGNED_INPUT_FEE_SIZE) : *weight;
     }
 
     if (IsMercaturaPQOutput(txo)) {
@@ -301,8 +313,16 @@ static std::optional<int64_t> GetSignedTxinFeeSize(const CWallet* wallet, const 
 // txouts needs to be in the order of tx.vin
 TxSize CalculateMaximumSignedTxSize(const CTransaction &tx, const CWallet *wallet, const std::vector<CTxOut>& txouts, const CCoinControl* coin_control)
 {
-    if (const auto grouped = wallet->EstimatePQGroupTransaction(tx, txouts, coin_control))
-        return TxSize{static_cast<int64_t>(grouped->fee_bytes),static_cast<int64_t>(grouped->weight)};
+    if (tx.vin.size() != txouts.size()) return TxSize{-1, -1};
+    if (const auto grouped = wallet->EstimatePQGroupTransaction(tx, txouts, coin_control)) {
+        if (grouped->fee_bytes > static_cast<size_t>(std::numeric_limits<int>::max())) return TxSize{-1, -1};
+        const int64_t bytes = static_cast<int64_t>(grouped->fee_bytes);
+        return TxSize{
+            ContextualPQFeeSize(bytes, grouped->sigop_cost),
+            static_cast<int64_t>(grouped->weight),
+            bytes,
+            grouped->sigop_cost};
+    }
     // version + nLockTime + input count + output count
     const int64_t base_size{
         4 + 4 +
@@ -352,9 +372,19 @@ TxSize CalculateMaximumSignedTxSize(const CTransaction &tx, const CWallet *walle
         fee_size += *txin_fee_size;
     }
 
-    // Keep the legacy field name vsize for now to minimize wallet churn.
-    // Its Mercatura meaning is the full serialized size used for fee policy.
-    return TxSize{fee_size, weight};
+    // Native PQ verification cost is independent of witness contents
+    // and must also apply when an input weight override is supplied.
+    int64_t sigop_cost{0};
+    for (const auto& txo : txouts) {
+        if (IsMercaturaPQOutput(txo)) {
+            sigop_cost += MERCATURA_PQ_SIGOPS_COST;
+        }
+    }
+
+    // Preserve actual transaction weight independently of contextual fees.
+    return TxSize{
+        ContextualPQFeeSize(fee_size, sigop_cost),
+        weight, fee_size, sigop_cost};
 }
 
 TxSize CalculateMaximumSignedTxSize(const CTransaction &tx, const CWallet *wallet, const CCoinControl* coin_control)
@@ -556,6 +586,14 @@ util::Result<CoinsResult> FetchSelectedInputs(const CWallet& wallet, const CCoin
             input_weight = CalculateMaximumSignedInputWeight(txout, outpoint, &coin_control.m_external_provider, can_grind_r, &coin_control);
         }
 
+        // Explicit weight estimates must not bypass native authorization costs.
+        if (weight_override) {
+            if (IsMercaturaPQOutput(txout)) {
+                input_bytes = ContextualPQFeeSize(std::max<int64_t>(input_bytes, MERCATURA_PQ_SIGNED_INPUT_FEE_SIZE), MERCATURA_PQ_SIGOPS_COST);
+            } else if (wallet.GetPQGroupRecord(txout.scriptPubKey)) {
+                input_bytes = ContextualPQFeeSize(std::max<int64_t>(input_bytes, 41 + 5301), 5);
+            }
+        }
         if (input_bytes == -1 || input_weight == -1) {
             return util::Error{strprintf(_("Not solvable pre-selected input %s"), outpoint.ToString())};
         }
@@ -583,7 +621,12 @@ util::Result<CoinsResult> FetchSelectedInputs(const CWallet& wallet, const CCoin
             // each input independently can reject sufficient selections too.
             const auto header_size = GetSerializeSize(TX_NO_WITNESS(CTransaction{CMutableTransaction{}})) + GetSerializeSize(model.vout.front()) + 2;
             const auto& rate = coin_selection_params.m_effective_feerate;
-            const CAmount aggregate_fee = rate.GetFee(sizes.vsize + coin_selection_params.tx_noinputs_size - header_size)
+            const int64_t bytes = sizes.fee_bytes
+                + int64_t{coin_selection_params.tx_noinputs_size}
+                - static_cast<int64_t>(header_size);
+            const int64_t budget = ContextualPQFeeSize(bytes, sizes.sigop_cost);
+            if (budget < 0) return util::Error{_("Selected input fees are out of range")};
+            const CAmount aggregate_fee = rate.GetFee(budget)
                 - rate.GetFee(coin_selection_params.tx_noinputs_size);
             auto outputs = result.All();
             CAmount standalone_fees{0};
@@ -754,7 +797,7 @@ CoinsResult AvailableCoins(const CWallet& wallet,
         int input_weight = CalculateMaximumSignedInputWeight(output, COutPoint(), provider.get(), can_grind_r, coinControl);
         if (wallet.GetPQGroupRecord(output.scriptPubKey)) {
             if (!wallet.MercaWeaveAvailable()) continue;
-            input_bytes = 41 + 5301; // conservative independent anchor during selection
+            input_bytes = ContextualPQFeeSize(41 + 5301, 5); // independent anchor bound
             input_weight = 41 * WITNESS_SCALE_FACTOR + 5301;
         }
         // Both estimates are derived from the same solvable descriptor. Mercatura

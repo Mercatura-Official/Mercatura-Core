@@ -30,12 +30,16 @@ int CalculateMaximumSignedInputSize(const CTxOut& txout, COutPoint outpoint, con
 int CalculateMaximumSignedInputWeight(const CTxOut& txout, const CWallet* pwallet, const CCoinControl* coin_control);
 int CalculateMaximumSignedInputWeight(const CTxOut& txout, COutPoint outpoint, const SigningProvider* pwallet, bool can_grind_r, const CCoinControl* coin_control);
 struct TxSize {
-    // Mercatura full serialized size used for fee accounting.
+    // Mercatura contextual fee size (full serialized bytes or sigop floor).
     // The legacy vsize name is retained for now to minimize wallet churn.
     int64_t vsize{-1};
 
     // Bitcoin-style BIP141 weight retained for transaction-weight limits.
     int64_t weight{-1};
+
+    // Serialized fee-byte estimate before contextual sigop adjustment.
+    int64_t fee_bytes{-1};
+    int64_t sigop_cost{0};
 };
 
 /** Calculate the size of the transaction using CoinControl to determine
