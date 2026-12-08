@@ -121,9 +121,26 @@ class EncryptionTransitionTest(BitcoinTestFramework):
 
             subprocess.check_call([
                 "icacls", str(directory),
+                "/setowner", f"*{owner_sid}",
+            ])
+
+            subprocess.check_call([
+                "icacls", str(directory),
                 "/inheritance:r",
                 "/grant:r", f"*{owner_sid}:(OI)(CI)F",
             ])
+
+            self.log.info("Windows portable directory owner SID: %s", owner_sid)
+            subprocess.check_call([
+                "icacls", str(directory),
+            ])
+
+            subprocess.check_call([
+                "powershell.exe", "-NoProfile", "-NonInteractive",
+                "-Command",
+                "$acl = Get-Acl -LiteralPath $env:MCA_TEST_PORTABLE_DIR; "
+                "Write-Output $acl.Owner; Write-Output $acl.Sddl",
+            ], env={**os.environ, "MCA_TEST_PORTABLE_DIR": str(directory)})
 
         for name in ("funder", "source", "donor"):
             node.createwallet(name, load_on_startup=True)
