@@ -4,8 +4,12 @@
 """Encrypt mixed native/imported/grouped ownership before and after recovery."""
 
 from contextlib import closing
+import csv
 from decimal import Decimal
+import os
 import sqlite3
+import subprocess
+import sys
 
 from test_framework.test_framework import BitcoinTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error
@@ -101,6 +105,26 @@ class EncryptionTransitionTest(BitcoinTestFramework):
         node = self.nodes[0]
         directory = node.datadir_path / "phase5f"
         directory.mkdir(mode=0o700)
+
+        if os.name != "nt":
+            if sys.platform == "darwin":
+                subprocess.check_call([
+                    "chmod", "-N", str(directory),
+                ])
+            directory.chmod(0o700)
+        else:
+            identity = subprocess.check_output(
+                ["whoami", "/user", "/fo", "csv", "/nh"],
+                text=True).strip()
+
+            owner_sid = next(csv.reader([identity]))[1]
+
+            subprocess.check_call([
+                "icacls", str(directory),
+                "/inheritance:r",
+                "/grant:r", f"*{owner_sid}:(OI)(CI)F",
+            ])
+
         for name in ("funder", "source", "donor"):
             node.createwallet(name, load_on_startup=True)
         funder = node.get_wallet_rpc("funder")
