@@ -2548,7 +2548,7 @@ util::Result<void> CWallet::CompleteMercaturaPQRecovery(
         return util::Error{Untranslated("Native PQ historical recovery is incomplete.")};
     }
 
-    const auto endpoint_is_current = [&]() {
+    const auto endpoint_is_current = [&]() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet) {
         bool active{false};
         bool next_active{false};
         int height{-1};
@@ -2843,7 +2843,10 @@ SignMercaturaPQInput(
     const uint256& genesis_hash,
     const PrecomputedTransactionData& txdata,
     std::string& error)
+    EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
 {
+    AssertLockHeld(wallet.cs_wallet);
+
     auto child_seed{
         wallet.ResolveMercaturaPQChildSeed(expected_commitment)
     };
