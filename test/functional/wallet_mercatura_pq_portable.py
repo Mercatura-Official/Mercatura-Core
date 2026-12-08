@@ -78,13 +78,6 @@ class MercaturaPQPortableTest(BitcoinTestFramework):
                 "icacls", str(directory),
             ])
 
-            subprocess.check_call([
-                "powershell.exe", "-NoProfile", "-NonInteractive",
-                "-Command",
-                "$acl = Get-Acl -LiteralPath $env:MCA_TEST_PORTABLE_DIR; "
-                "Write-Output $acl.Owner; Write-Output $acl.Sddl",
-            ], env={**os.environ, "MCA_TEST_PORTABLE_DIR": str(directory)})
-
         backup = directory / "master.pqseed"
         restored_backup = directory / "restored.pqseed"
 
@@ -630,6 +623,11 @@ class MercaturaPQPortableTest(BitcoinTestFramework):
         if os.name != "nt":
             malformed_file.chmod(0o600)
         else:
+            # Python-created files may default to the Administrators owner.
+            subprocess.check_call([
+                "icacls", str(malformed_file),
+                "/setowner", f"*{owner_sid}",
+            ])
             subprocess.check_call([
                 "icacls", str(malformed_file),
                 "/inheritance:r",
@@ -1378,6 +1376,11 @@ class MercaturaPQPortableTest(BitcoinTestFramework):
                 if os.name != "nt":
                     bad.chmod(0o600)
                 else:
+                    # Python-created files may default to the Administrators owner.
+                    subprocess.check_call([
+                        "icacls", str(bad),
+                        "/setowner", f"*{owner_sid}",
+                    ])
                     subprocess.check_call([
                         "icacls", str(bad),
                         "/inheritance:r",

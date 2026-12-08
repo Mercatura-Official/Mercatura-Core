@@ -135,13 +135,6 @@ class EncryptionTransitionTest(BitcoinTestFramework):
                 "icacls", str(directory),
             ])
 
-            subprocess.check_call([
-                "powershell.exe", "-NoProfile", "-NonInteractive",
-                "-Command",
-                "$acl = Get-Acl -LiteralPath $env:MCA_TEST_PORTABLE_DIR; "
-                "Write-Output $acl.Owner; Write-Output $acl.Sddl",
-            ], env={**os.environ, "MCA_TEST_PORTABLE_DIR": str(directory)})
-
         for name in ("funder", "source", "donor"):
             node.createwallet(name, load_on_startup=True)
         funder = node.get_wallet_rpc("funder")
