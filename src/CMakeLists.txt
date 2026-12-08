@@ -139,6 +139,7 @@ add_library(bitcoin_common STATIC EXCLUDE_FROM_ALL
   outputtype.cpp
   policy/feerate.cpp
   policy/policy.cpp
+  policy/settings.cpp
   pow.cpp
   protocol.cpp
   psbt.cpp
@@ -267,7 +268,6 @@ add_library(bitcoin_node STATIC EXCLUDE_FROM_ALL
   policy/fees/block_policy_estimator_args.cpp
   policy/packages.cpp
   policy/rbf.cpp
-  policy/settings.cpp
   policy/truc_policy.cpp
   private_broadcast.cpp
   rest.cpp
