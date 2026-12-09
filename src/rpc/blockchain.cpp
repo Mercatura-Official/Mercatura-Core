@@ -2165,13 +2165,10 @@ static CAmount BlockStatsPreciseFeeRate(CAmount fee, int64_t weight)
 
 static UniValue BlockStatsFeeRateJSON(CAmount scaled)
 {
-    const std::string fraction =
-        std::to_string(BLOCKSTATS_FEERATE_SCALE +
-                       scaled % BLOCKSTATS_FEERATE_SCALE).substr(1);
-
     UniValue result;
-    result.setNumStr(std::to_string(scaled / BLOCKSTATS_FEERATE_SCALE) +
-                     "." + fraction);
+    result.setNumStr(strprintf("%d.%06d",
+                              scaled / BLOCKSTATS_FEERATE_SCALE,
+                              scaled % BLOCKSTATS_FEERATE_SCALE));
     return result;
 }
 
