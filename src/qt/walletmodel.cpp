@@ -145,18 +145,30 @@ void WalletModel::updateTransaction()
 
 void WalletModel::updateOwnership()
 {
-    // The core callback may arrive while unlock still holds cs_wallet. Retry
-    // on the event loop, independently of block tips and the balance timer.
+    if (m_ownership_retry_pending) return;
+
+    const auto schedule_retry = [this] {
+        m_ownership_retry_pending = true;
+        QTimer::singleShot(MODEL_UPDATE_DELAY, this, [this] {
+            m_ownership_retry_pending = false;
+            updateOwnership();
+        });
+    };
+
     fForceCheckBalanceChanged = true;
+
     if (!transactionTableModel->refreshOwnership()) {
-        QTimer::singleShot(MODEL_UPDATE_DELAY, this, &WalletModel::updateOwnership);
+        schedule_retry();
         return;
     }
+
     pollBalanceChanged();
+
     if (fForceCheckBalanceChanged) {
-        QTimer::singleShot(MODEL_UPDATE_DELAY, this, &WalletModel::updateOwnership);
+        schedule_retry();
         return;
     }
+
     Q_EMIT ownershipChanged();
 }
 
