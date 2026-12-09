@@ -169,6 +169,13 @@ util::Result<void> WriteProtectedFile(
         return FileError("Invalid portable file path.");
     }
 
+    // Create a missing export directory with private permissions.
+    // Never change permissions on an existing directory.
+    if (mkdir(parent.c_str(), 0700) != 0 && errno != EEXIST) {
+        return FileError(
+            "Cannot create protected portable export directory.");
+    }
+
     FileDescriptor directory{
         open(parent.c_str(),
              O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};

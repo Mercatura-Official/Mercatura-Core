@@ -599,7 +599,7 @@ RPCHelpMan exportpqseed()
         {
             {"filename", RPCArg::Type::STR,
                 RPCArg::Optional::NO,
-                "Destination protected file path on the RPC server"},
+                "Destination protected file path on the RPC server. A missing immediate parent directory is created securely; existing directories must already be protected."},
         },
         RPCResult{
             RPCResult::Type::OBJ, "", "",
@@ -745,7 +745,7 @@ RPCHelpMan exportpqprivkey()
             {"address", RPCArg::Type::STR, RPCArg::Optional::NO,
                 "Owned Standard PQ witness-v2 address"},
             {"filename", RPCArg::Type::STR, RPCArg::Optional::NO,
-                "Destination protected file path on the RPC server"},
+                "Destination protected file path on the RPC server. A missing immediate parent directory is created securely; existing directories must already be protected."},
         },
         RPCResult{
             RPCResult::Type::OBJ, "", "",
@@ -908,7 +908,7 @@ RPCHelpMan exportmercaweave()
         "Existing files are never overwritten.\n",
         {
             {"filename", RPCArg::Type::STR, RPCArg::Optional::NO,
-                "Destination protected file path on the RPC server"},
+                "Destination protected file path on the RPC server. A missing immediate parent directory is created securely; existing directories must already be protected."},
         },
         RPCResult{
             RPCResult::Type::OBJ, "", "",

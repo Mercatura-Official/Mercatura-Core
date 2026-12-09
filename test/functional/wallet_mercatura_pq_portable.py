@@ -47,36 +47,14 @@ class MercaturaPQPortableTest(BitcoinTestFramework):
         recipient = node.get_wallet_rpc("portable_recipient")
 
         directory = node.datadir_path / "portable-secrets"
-        directory.mkdir(mode=0o700)
+        assert not directory.exists()
 
-        if os.name != "nt":
-            if sys.platform == "darwin":
-                subprocess.check_call([
-                    "chmod", "-N", str(directory),
-                ])
-            directory.chmod(0o700)
-        else:
+        if os.name == "nt":
             identity = subprocess.check_output(
                 ["whoami", "/user", "/fo", "csv", "/nh"],
                 text=True).strip()
 
             owner_sid = next(csv.reader([identity]))[1]
-
-            subprocess.check_call([
-                "icacls", str(directory),
-                "/setowner", f"*{owner_sid}",
-            ])
-
-            subprocess.check_call([
-                "icacls", str(directory),
-                "/inheritance:r",
-                "/grant:r", f"*{owner_sid}:(OI)(CI)F",
-            ])
-
-            self.log.info("Windows portable directory owner SID: %s", owner_sid)
-            subprocess.check_call([
-                "icacls", str(directory),
-            ])
 
         backup = directory / "master.pqseed"
         restored_backup = directory / "restored.pqseed"
@@ -88,6 +66,12 @@ class MercaturaPQPortableTest(BitcoinTestFramework):
 
         assert_equal(source.exportpqseed(str(backup)),
                      {"exported": True})
+
+        assert directory.is_dir()
+
+        if os.name != "nt":
+            assert_equal(
+                stat.S_IMODE(directory.stat().st_mode), 0o700)
 
         original = backup.read_bytes()
         assert_equal(len(original), 144)

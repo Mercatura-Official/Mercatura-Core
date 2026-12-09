@@ -321,8 +321,50 @@ bool PinDirectory(
     return true;
 }
 
+bool CreateProtectedDirectory(
+    const std::wstring& name, PSID owner)
+{
+    const DWORD acl_size =
+        sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) -
+        sizeof(DWORD) + GetLengthSid(owner);
+
+    std::vector<unsigned char> acl_buffer(acl_size);
+    auto* acl = reinterpret_cast<PACL>(acl_buffer.data());
+
+    SECURITY_DESCRIPTOR descriptor{};
+
+    if (!InitializeAcl(acl, acl_size, ACL_REVISION) ||
+        !AddAccessAllowedAceEx(
+            acl, ACL_REVISION,
+            OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+            FILE_ALL_ACCESS, owner) ||
+        !InitializeSecurityDescriptor(
+            &descriptor, SECURITY_DESCRIPTOR_REVISION) ||
+        !SetSecurityDescriptorOwner(
+            &descriptor, owner, FALSE) ||
+        !SetSecurityDescriptorDacl(
+            &descriptor, TRUE, acl, FALSE) ||
+        !SetSecurityDescriptorControl(
+            &descriptor,
+            SE_DACL_PROTECTED, SE_DACL_PROTECTED)) {
+        return false;
+    }
+
+    SECURITY_ATTRIBUTES attributes{};
+    attributes.nLength = sizeof(attributes);
+    attributes.lpSecurityDescriptor = &descriptor;
+    attributes.bInheritHandle = FALSE;
+
+    if (CreateDirectoryW(name.c_str(), &attributes)) {
+        return true;
+    }
+
+    return GetLastError() == ERROR_ALREADY_EXISTS;
+}
+
 bool PreparePath(
-    const fs::path& input, ProtectedPath& path)
+    const fs::path& input, ProtectedPath& path,
+    bool create_parent = false)
 {
     path.full = input.native();
 
@@ -389,9 +431,17 @@ bool PreparePath(
             return true;
         }
 
-        if (!PinDirectory(
-                path, path.full.substr(0, end),
-                end == last)) {
+        const auto directory = path.full.substr(0, end);
+
+        if (create_parent && end == last) {
+            // Validate the filename before creating its directory.
+            if (!SafeComponent(path.full.substr(end + 1)) ||
+                !CreateProtectedDirectory(directory, path.Owner())) {
+                return false;
+            }
+        }
+
+        if (!PinDirectory(path, directory, end == last)) {
             return false;
         }
 
@@ -491,7 +541,7 @@ util::Result<void> WriteProtectedFile(
 
     ProtectedPath path;
 
-    if (!PreparePath(filename, path)) {
+    if (!PreparePath(filename, path, true)) {
         return FileError(
             "Unsafe portable file path or directory ACL. "
             "Use a private absolute local Windows path.");
