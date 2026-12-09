@@ -586,7 +586,7 @@ RPCHelpMan exportpqseed()
 {
     return RPCHelpMan{
         "exportpqseed",
-        "\nExport the native Mercatura PQ master seed and "
+        "Export the native Mercatura PQ master seed and "
         "deterministic recovery metadata to a protected file.\n"
         "WARNING: The exported file contains an UNENCRYPTED "
         "master seed, even if the wallet is encrypted.\n"
@@ -656,7 +656,7 @@ RPCHelpMan importpqseed()
 {
     return RPCHelpMan{
         "importpqseed",
-        "\nRestore a native Mercatura PQ master seed and "
+        "Restore a native Mercatura PQ master seed and "
         "deterministic recovery metadata from a protected file.\n"
         "Requires an eligible blank wallet. Encrypted wallets "
         "must be unlocked.\n"
@@ -733,7 +733,7 @@ RPCHelpMan exportpqprivkey()
 {
     return RPCHelpMan{
         "exportpqprivkey",
-        "\nExport one owned Standard PQ private key to a protected file.\n"
+        "Export one owned Standard PQ private key to a protected file.\n"
         "WARNING: The file contains an UNENCRYPTED child seed, "
         "even when the wallet is encrypted.\n"
         "Anyone possessing this file can spend funds belonging "
@@ -819,7 +819,7 @@ RPCHelpMan importpqprivkey()
 {
     return RPCHelpMan{
         "importpqprivkey",
-        "\nImport one independent Standard PQ private key "
+        "Import one independent Standard PQ private key "
         "from a protected file.\n"
         "Requires an initialized native PQ wallet. "
         "Encrypted wallets must be unlocked.\n"
@@ -899,7 +899,7 @@ RPCHelpMan exportmercaweave()
 {
     return RPCHelpMan{
         "exportmercaweave",
-        "\nExport authenticated MercaWeave issued-address recovery records.\n"
+        "Export authenticated MercaWeave issued-address recovery records.\n"
         "Requires the wallet to be unlocked.\n"
         "The file contains privacy-sensitive public ownership metadata, "
         "but no private keys or master seed.\n"
@@ -963,7 +963,7 @@ RPCHelpMan importmercaweave()
 {
     return RPCHelpMan{
         "importmercaweave",
-        "\nRestore or extend authenticated MercaWeave issued-address records.\n"
+        "Restore or extend authenticated MercaWeave issued-address records.\n"
         "Requires an initialized native PQ wallet with the matching "
         "master seed. Encrypted wallets must be unlocked.\n"
         "Identical records are accepted without changing the wallet. "
@@ -1036,7 +1036,7 @@ RPCHelpMan extendpqrecoveryrange()
 {
     return RPCHelpMan{
         "extendpqrecoveryrange",
-        "\nExtend the native PQ deterministic recovery ranges.\n"
+        "Extend the native PQ deterministic recovery ranges.\n"
         "The arguments specify absolute receive and change "
         "address counts, not additional address counts.\n"
         "Existing ranges cannot be reduced.\n"
