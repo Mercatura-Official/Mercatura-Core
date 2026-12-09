@@ -234,9 +234,10 @@ RPCHelpMan encryptwallet()
                 "Use the walletpassphrase call for this, and then walletlock call.\n"
                 "If the wallet is already encrypted, use the walletpassphrasechange call.\n"
                 "** IMPORTANT **\n"
-                "For security reasons, the encryption process will generate a new HD seed, resulting\n"
-                "in the creation of a fresh set of active descriptors. Therefore, it is crucial to\n"
-                "securely back up the newly generated wallet file using the backupwallet RPC.\n",
+                "Encryption preserves the existing native Mercatura PQ master seed and imported PQ keys.\n"
+                "Create a fresh encrypted wallet backup using the backupwallet RPC.\n"
+                "Previous unencrypted backups and exported recovery secrets remain sensitive.\n"
+                "Protect them against unauthorized access.\n",
                 {
                     {"passphrase", RPCArg::Type::STR, RPCArg::Optional::NO, "The pass phrase to encrypt the wallet with. It must be at least 1 character, but should be long."},
                 },
@@ -244,7 +245,7 @@ RPCHelpMan encryptwallet()
                 RPCExamples{
             "\nEncrypt your wallet\n"
             + HelpExampleCli("encryptwallet", "\"my pass phrase\"") +
-            "\nNow set the passphrase to use the wallet, such as for signing or sending bitcoin\n"
+            "\nNow set the passphrase to use the wallet, such as for signing or sending Mercatura\n"
             + HelpExampleCli("walletpassphrase", "\"my pass phrase\"") +
             "\nNow we can do something like sign\n"
             + HelpExampleCli("signmessage", "\"address\" \"test message\"") +
@@ -285,7 +286,7 @@ RPCHelpMan encryptwallet()
         throw JSONRPCError(RPC_WALLET_ENCRYPTION_FAILED, error.empty() ? "Error: Failed to encrypt the wallet." : error.original);
     }
 
-    return "wallet encrypted; The keypool has been flushed and a new HD seed was generated. You need to make a new backup with the backupwallet RPC.";
+    return "wallet encrypted; Existing native PQ recovery secrets have been preserved. Create a fresh encrypted backup using the backupwallet RPC. Previous unencrypted backups and exported recovery secrets remain sensitive.";
 },
     };
 }

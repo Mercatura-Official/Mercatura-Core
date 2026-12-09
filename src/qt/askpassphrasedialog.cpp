@@ -137,10 +137,11 @@ void AskPassphraseDialog::accept()
                                              "<qt>" +
                                              tr("Your wallet is now encrypted. ") + encryption_reminder +
                                              "<br><br><b>" +
-                                             tr("IMPORTANT: Any previous backups you have made of your wallet file "
-                                             "should be replaced with the newly generated, encrypted wallet file. "
-                                             "For security reasons, previous backups of the unencrypted wallet file "
-                                             "will become useless as soon as you start using the new, encrypted wallet.") +
+                                             tr("IMPORTANT: Create a fresh encrypted wallet backup. "
+                                             "Encryption preserves your existing native PQ recovery secrets. "
+                                             "Previous unencrypted backups and exported recovery secrets remain sensitive "
+                                             "and must be protected against unauthorized access. "
+                                             "Verify your new backup before retiring older backups.") +
                                              "</b></qt>");
                     } else {
                         QMessageBox::critical(this, tr("Wallet encryption failed"),
