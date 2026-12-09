@@ -2442,7 +2442,43 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
         }
 
         if (native_recovery && block_height >= recovery_height) {
-            break;
+            // Allow pending block notifications to update the wallet
+            // before deciding whether historical coverage is complete.
+            BlockUntilSyncedToCurrentChain();
+
+            LOCK(cs_wallet);
+
+            const int current_height = GetLastBlockHeight();
+            const uint256 current_tip = GetLastBlockHash();
+
+            if (current_height <= recovery_height) {
+                break;
+            }
+
+            uint256 previous_endpoint;
+            if (!chain().findAncestorByHeight(
+                    current_tip, recovery_height,
+                    FoundBlock().hash(previous_endpoint)) ||
+                previous_endpoint != recovery_endpoint) {
+                result.status = ScanResult::FAILURE;
+                result.last_failed_block = recovery_endpoint;
+                break;
+            }
+
+            recovery_endpoint = current_tip;
+            recovery_height = current_height;
+
+            next_block = false;
+            chain().findBlock(block_hash,
+                FoundBlock().nextBlock(
+                    FoundBlock().inActiveChain(next_block)
+                        .hash(next_block_hash)));
+
+            if (!next_block) {
+                result.status = ScanResult::FAILURE;
+                result.last_failed_block = block_hash;
+                break;
+            }
         }
 
         if (max_height && block_height >= *max_height) {

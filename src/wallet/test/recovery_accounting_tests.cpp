@@ -1099,7 +1099,7 @@ BOOST_AUTO_TEST_CASE(native_portable_recovery_completion)
     const auto txid = funded.vtx[0]->GetHash();
 
     const auto genesis = Params().GetConsensus().hashGenesisBlock;
-    const int height = chain.getHeight().value();
+    int height = chain.getHeight().value();
     auto tip = chain.getBlockHash(height);
     std::optional<Txid> replacement_txid;
 
@@ -1233,11 +1233,43 @@ BOOST_AUTO_TEST_CASE(native_portable_recovery_completion)
         WalletRescanReserver reserver(*target);
         BOOST_REQUIRE(reserver.reserve());
 
+        bool advanced{false};
+        std::optional<Txid> additional_txid;
+        const auto original_tip = tip;
+
+        chain.before_read = [&](const uint256& hash,
+                                const interfaces::FoundBlock&) {
+            if (hash != original_tip || advanced) return;
+
+            advanced = true;
+
+            const auto additional = Fund(
+                GetScriptForDestination(*destination), 3 * COIN);
+
+            additional_txid = additional.vtx[0]->GetHash();
+
+            height = chain.getHeight().value();
+            tip = chain.getBlockHash(height);
+
+            LOCK(target->cs_wallet);
+            target->SetLastBlockProcessed(height, tip);
+        };
+
         successful = target->ScanForWalletTransactions(
             genesis, 0, std::nullopt, reserver,
             true, false, false, /*complete_native_recovery=*/true);
 
+        chain.before_read = {};
+
+        BOOST_REQUIRE(advanced);
+        BOOST_REQUIRE(additional_txid);
         BOOST_REQUIRE(successful.status == CWallet::ScanResult::SUCCESS);
+
+        {
+            LOCK(target->cs_wallet);
+            BOOST_REQUIRE(target->mapWallet.contains(*additional_txid));
+            BOOST_CHECK(target->mapWallet.at(*additional_txid).isConfirmed());
+        }
         BOOST_REQUIRE(successful.last_scanned_height);
         BOOST_CHECK_EQUAL(*successful.last_scanned_height, height);
         BOOST_CHECK(successful.last_scanned_block == tip);
@@ -1248,6 +1280,31 @@ BOOST_AUTO_TEST_CASE(native_portable_recovery_completion)
             BOOST_REQUIRE(target->mapWallet.contains(txid));
             BOOST_CHECK(target->mapWallet.at(txid).isConfirmed());
             BOOST_CHECK(target->PQRecoveryPending());
+        }
+
+        // Restore the original chain before the reorganization test.
+        BlockValidationState state;
+        CBlockIndex* added_index;
+
+        {
+            LOCK(cs_main);
+            added_index =
+                m_node.chainman->m_blockman.LookupBlockIndex(tip);
+        }
+
+        BOOST_REQUIRE(added_index);
+        BOOST_REQUIRE(
+            m_node.chainman->ActiveChainstate().InvalidateBlock(
+                state, added_index));
+
+        height = chain.getHeight().value();
+        tip = chain.getBlockHash(height);
+
+        BOOST_CHECK(tip == original_tip);
+
+        {
+            LOCK(target->cs_wallet);
+            target->SetLastBlockProcessed(height, tip);
         }
 
         // Deliberately release the reservation without completion.
