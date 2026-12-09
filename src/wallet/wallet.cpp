@@ -5317,6 +5317,7 @@ void CWallet::CatchUpPQGroups()
         const auto result = ScanForWalletTransactions(start_hash, start, end, reserver,
             /*fUpdate=*/true, /*save_progress=*/false, /*show_progress=*/false);
         LOCK(cs_wallet);
+        const auto previous_error = m_pq_group_catchup_error;
         CBlockLocator locator;
         uint256 active_end;
         const bool complete = result.status == ScanResult::SUCCESS &&
@@ -5346,13 +5347,21 @@ void CWallet::CatchUpPQGroups()
         }
         m_pq_group_replaying = false;
         MarkDirty();
-        NotifyOwnershipChanged();
+        // Intermediate historical batches already deliver transaction
+        // notifications. Avoid rebuilding the entire Qt history until
+        // recovery completes or its error state changes.
+        if (!m_pq_group_catchup_pending ||
+            previous_error != m_pq_group_catchup_error) {
+            NotifyOwnershipChanged();
+        }
     } catch (const std::exception& error) {
         LOCK(cs_wallet);
         m_pq_group_replaying = false;
         m_pq_group_replaying_mempool = false;
+        const bool error_changed =
+            m_pq_group_catchup_error != error.what();
         m_pq_group_catchup_error = error.what();
-        NotifyOwnershipChanged();
+        if (error_changed) NotifyOwnershipChanged();
     }
 }
 
