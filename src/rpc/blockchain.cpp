@@ -2143,12 +2143,44 @@ static inline bool SetHasKeys(const std::set<T>& set, const Tk& key, const Args&
 // outpoint (needed for the utxo index) + nHeight + fCoinBase
 static constexpr size_t PER_UTXO_OVERHEAD = sizeof(COutPoint) + sizeof(uint32_t) + sizeof(bool);
 
+// Fixed-point precision for informational fee-rate statistics only.
+static constexpr int64_t BLOCKSTATS_FEERATE_SCALE{1000000};
+
+static CAmount BlockStatsPreciseFeeRate(CAmount fee, int64_t weight)
+{
+    if (weight <= 0) return 0;
+
+    const CAmount numerator = fee * WITNESS_SCALE_FACTOR;
+    const CAmount whole = numerator / weight;
+    const CAmount remainder = numerator % weight;
+
+    if (whole > (std::numeric_limits<CAmount>::max() -
+                 BLOCKSTATS_FEERATE_SCALE) / BLOCKSTATS_FEERATE_SCALE) {
+        throw JSONRPCError(RPC_MISC_ERROR, "Block fee rate exceeds statistics representation");
+    }
+
+    return whole * BLOCKSTATS_FEERATE_SCALE +
+           remainder * BLOCKSTATS_FEERATE_SCALE / weight;
+}
+
+static UniValue BlockStatsFeeRateJSON(CAmount scaled)
+{
+    const std::string fraction =
+        std::to_string(BLOCKSTATS_FEERATE_SCALE +
+                       scaled % BLOCKSTATS_FEERATE_SCALE).substr(1);
+
+    UniValue result;
+    result.setNumStr(std::to_string(scaled / BLOCKSTATS_FEERATE_SCALE) +
+                     "." + fraction);
+    return result;
+}
+
 static RPCHelpMan getblockstats()
 {
     return RPCHelpMan{
         "getblockstats",
         "Compute per block statistics for a given window. All amounts are in Mercatura base units (cents).\n"
-                "Transaction sizes are serialized bytes; compatibility feerates remain per virtual byte, not full-byte fee-accounting rates.\n"
+                "Transaction sizes are serialized bytes; compatibility feerates remain per virtual byte, not full-byte fee-accounting rates. Fee rates are reported with six decimal places of precision.\n"
                 "total_out measures turnover and may exceed MAX_MONEY; an unrepresentable signed-64-bit total is an error when requested.\n"
                 "It won't work for some heights with pruning.\n",
                 {
@@ -2333,7 +2365,7 @@ static RPCHelpMan getblockstats()
             totalfee += txfee;
 
             // New feerate uses Mercatura base units per virtual byte instead of per serialized byte
-            CAmount feerate = weight ? (txfee * WITNESS_SCALE_FACTOR) / weight : 0;
+            CAmount feerate = BlockStatsPreciseFeeRate(txfee, weight);
             if (do_feerate_percentiles) {
                 feerate_array.emplace_back(feerate, weight);
             }
@@ -2346,25 +2378,25 @@ static RPCHelpMan getblockstats()
 
     UniValue feerates_res(UniValue::VARR);
     for (int64_t i = 0; i < NUM_GETBLOCKSTATS_PERCENTILES; i++) {
-        feerates_res.push_back(feerate_percentiles[i]);
+        feerates_res.push_back(BlockStatsFeeRateJSON(feerate_percentiles[i]));
     }
 
     UniValue ret_all(UniValue::VOBJ);
     ret_all.pushKV("avgfee", (block.vtx.size() > 1) ? totalfee / (block.vtx.size() - 1) : 0);
-    ret_all.pushKV("avgfeerate", total_weight ? (totalfee * WITNESS_SCALE_FACTOR) / total_weight : 0); // Unit: sat/vbyte
+    ret_all.pushKV("avgfeerate", BlockStatsFeeRateJSON(BlockStatsPreciseFeeRate(totalfee, total_weight)));
     ret_all.pushKV("avgtxsize", (block.vtx.size() > 1) ? total_size / (block.vtx.size() - 1) : 0);
     ret_all.pushKV("blockhash", pindex.GetBlockHash().GetHex());
     ret_all.pushKV("feerate_percentiles", std::move(feerates_res));
     ret_all.pushKV("height", pindex.nHeight);
     ret_all.pushKV("ins", inputs);
     ret_all.pushKV("maxfee", fees.maximum);
-    ret_all.pushKV("maxfeerate", feerates.maximum);
+    ret_all.pushKV("maxfeerate", BlockStatsFeeRateJSON(feerates.maximum));
     ret_all.pushKV("maxtxsize", txsizes.maximum);
     ret_all.pushKV("medianfee", CalculateTruncatedMedian(fee_array));
     ret_all.pushKV("mediantime", pindex.GetMedianTimePast());
     ret_all.pushKV("mediantxsize", CalculateTruncatedMedian(txsize_array));
     ret_all.pushKV("minfee", fees.minimum.value_or(0));
-    ret_all.pushKV("minfeerate", feerates.minimum.value_or(0));
+    ret_all.pushKV("minfeerate", BlockStatsFeeRateJSON(feerates.minimum.value_or(0)));
     ret_all.pushKV("mintxsize", txsizes.minimum.value_or(0));
     ret_all.pushKV("outs", outputs);
     CAmount reported_subsidy;
