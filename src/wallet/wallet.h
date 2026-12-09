@@ -900,7 +900,8 @@ public:
         const uint256& start_block,
         int start_height,
         const ScanResult& result,
-        const WalletRescanReserver& reserver);
+        const WalletRescanReserver& reserver,
+        bool* retryable = nullptr);
 
     void transactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason) override;
     /** Set the next time this wallet should resend transactions to 12-36 hours from now, ~1 day on average. */

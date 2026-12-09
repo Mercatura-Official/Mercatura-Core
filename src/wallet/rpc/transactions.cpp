@@ -926,14 +926,67 @@ RPCHelpMan rescanblockchain()
     }
 
     if (pwallet->PQRecoveryPending()) {
-        const auto completion =
-            pwallet->CompleteMercaturaPQRecovery(
-                start_block, start_height, result, reserver);
+        constexpr int MAX_RECOVERY_CONTINUATIONS{8};
 
-        if (!completion) {
-            throw JSONRPCError(
-                RPC_WALLET_ERROR,
-                util::ErrorString(completion).original);
+        for (int attempt = 0;; ++attempt) {
+            pwallet->BlockUntilSyncedToCurrentChain();
+
+            bool retryable{false};
+
+            const auto completion =
+                pwallet->CompleteMercaturaPQRecovery(
+                    start_block, start_height, result, reserver,
+                    &retryable);
+
+            if (completion) break;
+
+            const auto error = util::ErrorString(completion).original;
+
+            if (attempt >= MAX_RECOVERY_CONTINUATIONS ||
+                !retryable) {
+                throw JSONRPCError(RPC_WALLET_ERROR, error);
+            }
+
+            pwallet->BlockUntilSyncedToCurrentChain();
+
+            uint256 next_hash;
+            int next_height;
+
+            {
+                LOCK(pwallet->cs_wallet);
+
+                if (!result.last_scanned_height ||
+                    pwallet->GetLastBlockHeight() <= *result.last_scanned_height) {
+                    throw JSONRPCError(RPC_WALLET_ERROR, error);
+                }
+
+                next_height = *result.last_scanned_height + 1;
+
+                uint256 previous_hash;
+                const auto tip = pwallet->GetLastBlockHash();
+
+                if (!pwallet->chain().findAncestorByHeight(
+                        tip, next_height - 1,
+                        FoundBlock().hash(previous_hash)) ||
+                    previous_hash != result.last_scanned_block ||
+                    !pwallet->chain().findAncestorByHeight(
+                        tip, next_height,
+                        FoundBlock().hash(next_hash))) {
+                    throw JSONRPCError(RPC_WALLET_ERROR, error);
+                }
+            }
+
+            result = pwallet->ScanForWalletTransactions(
+                next_hash, next_height, std::nullopt, reserver,
+                /*fUpdate=*/true, /*save_progress=*/false,
+                /*show_progress=*/true,
+                /*complete_native_recovery=*/true);
+
+            if (result.status != CWallet::ScanResult::SUCCESS) {
+                throw JSONRPCError(
+                    RPC_WALLET_ERROR,
+                    "Native PQ recovery continuation failed or was interrupted.");
+            }
         }
     }
 

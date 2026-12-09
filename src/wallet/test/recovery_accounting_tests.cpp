@@ -1395,6 +1395,49 @@ BOOST_AUTO_TEST_CASE(native_portable_recovery_completion)
 
         BOOST_CHECK(target->PQRecoveryPending());
 
+        // Ordinary advancement after scanning must permit
+        // authenticated incremental recovery.
+        const auto previous_height = height;
+
+        const auto additional = Fund(
+            GetScriptForDestination(*destination), 3 * COIN);
+
+        const auto additional_txid = additional.vtx[0]->GetHash();
+
+        height = chain.getHeight().value();
+        tip = chain.getBlockHash(height);
+
+        BOOST_REQUIRE_EQUAL(height, previous_height + 1);
+
+        {
+            LOCK(target->cs_wallet);
+            target->SetLastBlockProcessed(height, tip);
+        }
+
+        bool retryable{false};
+
+        BOOST_CHECK(!target->CompleteMercaturaPQRecovery(
+            genesis, 0, successful, reserver, &retryable));
+
+        BOOST_CHECK(retryable);
+        BOOST_CHECK(target->PQRecoveryPending());
+
+        successful = target->ScanForWalletTransactions(
+            tip, height, std::nullopt, reserver,
+            true, false, false, /*complete_native_recovery=*/true);
+
+        BOOST_REQUIRE(successful.status == CWallet::ScanResult::SUCCESS);
+        BOOST_REQUIRE(successful.last_scanned_height);
+        BOOST_CHECK_EQUAL(*successful.last_scanned_height, height);
+        BOOST_CHECK(successful.last_scanned_block == tip);
+
+        {
+            LOCK(target->cs_wallet);
+            BOOST_REQUIRE(target->mapWallet.contains(additional_txid));
+            BOOST_CHECK(target->mapWallet.at(additional_txid).isConfirmed());
+            BOOST_CHECK(target->PQRecoveryPending());
+        }
+
         // Each injected write failure must leave recovery pending.
         for (const auto& key : {
                 DBKeys::TX,

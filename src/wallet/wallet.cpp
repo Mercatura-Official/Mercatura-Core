@@ -2282,6 +2282,7 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
     assert(reserver.isReserved());
     assert(&reserver.m_wallet == this);
 
+    const auto previous_recovery = reserver.m_native_recovery_scan;
     reserver.m_native_recovery_scan.reset();
 
     uint256 block_hash = start_block;
@@ -2300,8 +2301,6 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
 
         if (!PQRecoveryPending() ||
             (m_pq_group_records && !m_pq_group_verified) ||
-            start_height != 0 ||
-            start_block != Params().GetConsensus().hashGenesisBlock ||
             max_height.has_value() || !fUpdate) {
             result.status = ScanResult::FAILURE;
             result.last_failed_block = start_block;
@@ -2310,6 +2309,41 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
 
         recovery_endpoint = GetLastBlockHash();
         recovery_height = GetLastBlockHeight();
+
+        if (start_height == 0) {
+            if (start_block != Params().GetConsensus().hashGenesisBlock) {
+                result.status = ScanResult::FAILURE;
+                result.last_failed_block = start_block;
+                return result;
+            }
+        } else {
+            uint256 previous_hash;
+            uint256 expected_start;
+
+            if (!previous_recovery ||
+                previous_recovery->status != ScanResult::SUCCESS ||
+                !previous_recovery->last_scanned_height ||
+                !previous_recovery->last_failed_block.IsNull() ||
+                start_height <= 0 ||
+                *previous_recovery->last_scanned_height != start_height - 1 ||
+                start_height > recovery_height ||
+                fAbortRescan ||
+                chain().shutdownRequested() ||
+                !chain().findAncestorByHeight(
+                    recovery_endpoint, start_height - 1,
+                    FoundBlock().hash(previous_hash)) ||
+                previous_hash != previous_recovery->last_scanned_block ||
+                !chain().findAncestorByHeight(
+                    recovery_endpoint, start_height,
+                    FoundBlock().hash(expected_start)) ||
+                expected_start != start_block) {
+                result.status = ScanResult::FAILURE;
+                result.last_failed_block = start_block;
+                return result;
+            }
+
+            result = *previous_recovery;
+        }
 
         for (auto& [txid, wtx] : mapWallet) {
             wtx.updateState(chain());
@@ -2331,7 +2365,9 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
     WalletLogPrintf("Rescan started from block %s... (%s)\n", start_block.ToString(),
                     fast_rescan_filter ? "fast variant using block filters" : "slow variant inspecting all blocks");
 
-    fAbortRescan = false;
+    if (!complete_native_recovery || start_height == 0) {
+        fAbortRescan = false;
+    }
     if (show_progress) ShowProgress(strprintf("[%s] %s", DisplayName(), _("Rescanning…")), 0); // show rescan progress in GUI as dialog or on splashscreen, if rescan required on startup (e.g. due to corruption)
     uint256 tip_hash = WITH_LOCK(cs_wallet, return GetLastBlockHash());
     uint256 end_hash = tip_hash;
@@ -2557,9 +2593,12 @@ util::Result<void> CWallet::CompleteMercaturaPQRecovery(
     const uint256& start_block,
     int start_height,
     const ScanResult& result,
-    const WalletRescanReserver& reserver)
+    const WalletRescanReserver& reserver,
+    bool* retryable)
 {
     LOCK(cs_wallet);
+
+    if (retryable) *retryable = false;
 
     if (!PQRecoveryPending()) {
         return util::Error{Untranslated("No native PQ recovery is pending.")};
@@ -2603,6 +2642,7 @@ util::Result<void> CWallet::CompleteMercaturaPQRecovery(
     };
 
     if (!endpoint_is_current()) {
+        if (retryable) *retryable = true;
         return util::Error{Untranslated("Chain changed during native PQ recovery; retry the full rescan.")};
     }
 
@@ -2651,6 +2691,10 @@ util::Result<void> CWallet::CompleteMercaturaPQRecovery(
     if (!endpoint_is_current() ||
         fAbortRescan ||
         chain().shutdownRequested()) {
+        if (retryable) {
+            *retryable = !fAbortRescan &&
+                !chain().shutdownRequested();
+        }
         return util::Error{Untranslated("Chain changed during native PQ recovery reconciliation.")};
     }
 
@@ -2674,18 +2718,43 @@ util::Result<void> CWallet::CompleteMercaturaPQRecovery(
 
     if (fAbortRescan || chain().shutdownRequested()) return abort();
 
-    if (!endpoint_is_current()) return abort();
+    const auto abort_chain_change = [&]() -> util::Result<void> {
+        batch.TxnAbort();
+        if (retryable) {
+            *retryable = !fAbortRescan &&
+                !chain().shutdownRequested();
+        }
+        return util::Error{
+            Untranslated("Chain changed during native PQ recovery reconciliation.")};
+    };
+
+    if (!endpoint_is_current()) return abort_chain_change();
 
     CBlockLocator locator;
 
     if (!chain().findBlock(result.last_scanned_block,
                            FoundBlock().locator(locator)) ||
-        locator.IsNull() ||
-        !endpoint_is_current() ||
-        !batch.WriteBestBlock(locator) ||
+        locator.IsNull()) {
+        return abort();
+    }
+
+    if (!endpoint_is_current()) return abort_chain_change();
+
+    if (!batch.WriteBestBlock(locator) ||
         (m_pq_group_records && !batch.WritePQGroupCatchup(locator)) ||
-        !batch.WriteWalletFlags(flags) ||
-        !batch.TxnCommit()) {
+        !batch.WriteWalletFlags(flags)) {
+        return abort();
+    }
+
+    if (fAbortRescan || chain().shutdownRequested()) {
+        return abort();
+    }
+
+    if (!endpoint_is_current()) {
+        return abort_chain_change();
+    }
+
+    if (!batch.TxnCommit()) {
         return abort();
     }
 
