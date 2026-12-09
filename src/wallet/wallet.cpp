@@ -1489,8 +1489,11 @@ CWalletTx* CWallet::AddToWallet(CTransactionRef tx, const TxState& state, const 
         }
     }
 
-    //// debug print
-    WalletLogPrintf("AddToWallet %s  %s%s %s\n", hash.ToString(), (fInsertedNew ? "new" : ""), (fUpdated ? "update" : ""), TxStateString(state));
+    // Avoid flooding the wallet log during historical replay.
+    // Preserve normal live transaction logging.
+    if (!rescanning_old_block && !m_pq_group_replaying_mempool) {
+        WalletLogPrintf("AddToWallet %s  %s%s %s\n", hash.ToString(), (fInsertedNew ? "new" : ""), (fUpdated ? "update" : ""), TxStateString(state));
+    }
 
     // Write to disk
     const bool replay = (m_pq_group_replaying && rescanning_old_block) || m_pq_group_replaying_mempool;
