@@ -1911,8 +1911,8 @@ BOOST_FIXTURE_TEST_CASE(CreateWallet, TestChain100Setup)
     // Loading will also ask for current mempool transactions
     wallet = TestLoadWallet(context);
     BOOST_CHECK(rescan_completed);
-    // AddToWallet events for block_tx and mempool_tx (x2)
-    BOOST_CHECK_EQUAL(addtx_count, 3);
+    // Historical block replay is silent; mempool processing is logged twice.
+    BOOST_CHECK_EQUAL(addtx_count, 2);
     {
         LOCK(wallet->cs_wallet);
         BOOST_CHECK(wallet->mapWallet.contains(block_tx.GetHash()));
@@ -1924,9 +1924,8 @@ BOOST_FIXTURE_TEST_CASE(CreateWallet, TestChain100Setup)
     // transactionAddedToMempool events are processed
     promise.set_value();
     m_node.validation_signals->SyncWithValidationInterfaceQueue();
-    // AddToWallet events for block_tx and mempool_tx events are counted a
-    // second time as the notification queue is processed
-    BOOST_CHECK_EQUAL(addtx_count, 5);
+    // Live block and mempool notifications each add one log entry.
+    BOOST_CHECK_EQUAL(addtx_count, 4);
 
 
     TestUnloadWallet(std::move(wallet));
