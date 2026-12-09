@@ -1024,6 +1024,17 @@ void WalletTests::mercaweaveReceiveAndSendTests()
             restart->SetLastBlockProcessed(206, authentication_tip);
             QVERIFY(restart->IsLocked());
             QVERIFY(!WITH_LOCK(restart->cs_wallet, return restart->HasMercaturaPQPlaintextSeed()));
+
+            // Reload restores the durable recovery cursor, but the
+            // catch-up worker must revalidate it against the active chain.
+            QVERIFY(!restart->PQRecoveryPending());
+            QVERIFY(!restart->PQGroupAuthenticationPending());
+            for (int attempt = 0; attempt < 5 && restart->PQGroupCatchupPending(); ++attempt) {
+                restart->CatchUpPQGroups();
+            }
+            QVERIFY(!restart->PQGroupCatchupPending());
+            QVERIFY(restart->IsLocked());
+
             MiniGUI restarted_gui(m_node, style.get());
             restarted_gui.initModelForWallet(m_node, restart, style.get());
             QCOMPARE(restarted_gui.walletModel->getCachedBalance().balance, expected_balance);
