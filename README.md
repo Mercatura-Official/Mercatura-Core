@@ -66,9 +66,23 @@ operational, cryptographic or economic risks.
 
 **[Download Mercatura Core](https://github.com/Mercatura-Core/Mercatura-Core/releases)**
 
-Official release packages are available for Windows, Linux and macOS.
-Consult the release notes for supported architectures, platform requirements,
-GPU availability and known issues.
+**Current release: [Mercatura Core v1.0.4](https://github.com/Mercatura-Core/Mercatura-Core/releases/tag/v1.0.4)**
+
+Upgrading to v1.0.4 is strongly recommended for users of previous releases.
+
+Official release packages are available for:
+
+- Windows x86_64 — installer and portable ZIP.
+- Linux x86_64.
+- macOS ARM64 — Apple Silicon.
+- macOS x86_64 — Intel.
+
+The Windows installer includes the required Qt libraries, plugins and
+Microsoft Visual C++ redistributable. The macOS packages provide the
+graphical application with native CPU mining.
+
+Consult the release notes for platform requirements, GPU availability
+and known issues.
 
 Verify downloaded files against the published checksums.
 
@@ -353,6 +367,22 @@ practices.
 
 Do not expose the RPC interface directly to the public internet.
 
+### RPC and Infrastructure Integration
+
+Mercatura Core v1.0.4 introduces substantial RPC correctness,
+wallet accounting and concurrency improvements, including:
+
+- Native post-quantum wallet capability reporting.
+- Wallet accounting completeness and recovery status reporting.
+- Protocol emission information through `getemissioninfo`.
+- MercaHash algorithm and version reporting in mining RPCs.
+- Improved block template subsidy and transaction fee reporting.
+- Expanded transaction resource accounting.
+- Improved PSBT analysis and contextual post-quantum fee calculation.
+
+These improvements support exchanges, mining infrastructure,
+block explorers, wallet services and third-party applications.
+
 ### Node Documentation
 
 - [Configuration Guide](doc/mercatura-conf.md)
@@ -371,6 +401,38 @@ they can be restored.
 
 Standard witness-v2 addresses remain the default for receiving,
 change and mining rewards.
+
+### Native Post-Quantum Wallet Portability
+
+Mercatura Core v1.0.4 introduces:
+
+- Native post-quantum master seed export and import.
+- Individual native post-quantum private key export and import.
+- Authenticated MercaWeave group portability.
+- Protected export directory creation.
+- Improved wallet encryption and backup guidance.
+- Durable historical wallet recovery and persistent recovery progress.
+- Improved wallet accounting completeness reporting.
+
+Master seeds, private keys and private wallet exports are sensitive
+recovery materials and must be stored securely.
+
+### Important Wallet Unlocking and Recovery Notice
+
+**Unencrypted wallets do not require unlocking.**
+
+Users upgrading existing encrypted wallets may need to unlock their
+wallet once to allow wallet authentication and historical recovery
+to complete.
+
+Balances and transaction history may appear incomplete until recovery
+has finished.
+
+Once recovery is complete, the wallet can be locked again. Ordinary
+balance and transaction monitoring should remain available while locked.
+
+Spending and protected private-key operations still require unlocking
+an encrypted wallet.
 
 ### Important MercaWeave Recovery Notice
 
