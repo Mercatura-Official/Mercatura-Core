@@ -229,11 +229,18 @@ static void http_request_cb(struct evhttp_request* req, void* arg)
         return;
     }
 
-    LogDebug(BCLog::HTTP, "Received a %s request for %s from %s\n",
-             RequestMethodString(hreq->GetRequestMethod()), SanitizeString(hreq->GetURI(), SAFE_CHARS_URI).substr(0, 100), hreq->GetPeer().ToStringAddrPort());
+    const std::string strURI{hreq->GetURI()};
+    // Reject encoded NUL before routing or decoding query parameters.
+    // Libevent's query helpers can still return decoded values as C strings.
+    if (strURI.find("%00") != std::string::npos) {
+        hreq->WriteHeader("Connection", "close");
+        hreq->WriteReply(HTTP_BAD_REQUEST, "Invalid HTTP request target");
+        return;
+    }
 
+    LogDebug(BCLog::HTTP, "Received a %s request for %s from %s\n",
+             RequestMethodString(hreq->GetRequestMethod()), SanitizeString(strURI, SAFE_CHARS_URI).substr(0, 100), hreq->GetPeer().ToStringAddrPort());
     // Find registered handler for prefix
-    std::string strURI = hreq->GetURI();
     std::string path;
     LOCK(g_httppathhandlers_mutex);
     std::vector<HTTPPathHandler>::const_iterator i = pathHandlers.begin();
