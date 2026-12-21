@@ -4,6 +4,8 @@
 
 """Basic Mercatura regtest node startup smoke test."""
 
+import re
+
 from test_framework.test_framework import BitcoinTestFramework
 
 
@@ -38,11 +40,12 @@ class MercaturaSmokeTest(BitcoinTestFramework):
         self.stop_node(0)
         with node.assert_debug_log(expected_msgs=[], unexpected_msgs=["the maximum supported"]):
             self.start_node(0, ["-maxconnections=2000"])
-        self.stop_node(0)
+        self.stop_node(0, expected_stderr=re.compile(r"^$|Warning: Reducing -maxconnections from 2000 to \d+, because of system limitations\."))
         for requested, reported in [(2001, 2001), (4294967296, 4294967296), (10**30, 2**63 - 1)]:
-            with node.assert_debug_log([f"Reducing -maxconnections from {reported} to 2000"]):
+            warning = f"Reducing -maxconnections from {reported} to 2000, the maximum supported."
+            with node.assert_debug_log([warning]):
                 self.start_node(0, [f"-maxconnections={requested}"])
-            self.stop_node(0)
+            self.stop_node(0, expected_stderr=re.compile(re.escape(f"Warning: {warning}")))
         self.start_node(0)
 
 
