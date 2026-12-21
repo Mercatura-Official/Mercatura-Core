@@ -111,87 +111,36 @@ class MercaturaCoinbaseMaturityTest(BitcoinTestFramework):
 
         assert balances["immature"] >= first_coinbase_value
 
-        #
-        # Height 100: first coinbase should still be immature under Bitcoin-style
-        # COINBASE_MATURITY semantics because it has not yet reached depth 101.
-        #
-        self.log.info(
-            "Mining block at the maturity boundary"
-        )
+        assert_equal(miner.listunspent(), [])
+        self.log.info("Checking next-block spendability at 100 confirmations")
+        boundary_hash, = self.generatetoaddress(node, 1, miner_address)
+        assert_equal(node.getblockcount(), COINBASE_MATURITY)
+        assert_equal(miner.getbalances()["mine"]["trusted"], first_coinbase_value)
+        first_coin, = miner.listunspent()
+        assert_equal(first_coin["confirmations"], COINBASE_MATURITY)
+        assert first_coin["spendable"]
 
-        self.generatetoaddress(
-            node,
-            1,
-            miner_address,
-        )
-
-        assert_equal(
-            node.getblockcount(),
-            COINBASE_MATURITY,
-        )
-
-        balances = miner.getbalances()["mine"]
-
-        self.log.info(
-            f"At height {COINBASE_MATURITY}: "
-            f"trusted={balances['trusted']}, "
-            f"immature={balances['immature']}"
-        )
-
-        assert_equal(
-            balances["trusted"],
-            Decimal("0.00"),
-        )
-
-        #
-        # Height 101: first coinbase becomes spendable.
-        #
-        self.log.info(
-            "Crossing the coinbase maturity boundary"
-        )
-
-        self.generatetoaddress(
-            node,
-            1,
-            miner_address,
-        )
-
-        assert_equal(
-            node.getblockcount(),
-            COINBASE_MATURITY + 1,
-        )
-
-        balances = miner.getbalances()["mine"]
-
-        self.log.info(
-            f"At height {COINBASE_MATURITY + 1}: "
-            f"trusted={balances['trusted']}, "
-            f"immature={balances['immature']}"
-        )
-
-        assert balances["trusted"] >= first_coinbase_value
-
-        #
-        # Spend matured PQ coinbase funds.
-        #
-        self.log.info(
-            "Spending matured PQ coinbase funds"
-        )
-
-        txid = miner.sendtoaddress(
-            receiver_address,
-            Decimal("1.00"),
-        )
-
+        txid = miner.sendtoaddress(receiver_address, Decimal("1.00"))
         assert txid in node.getrawmempool()
         node.syncwithvalidationinterfacequeue()
+        assert_equal(receiver.getbalances()["mine"]["untrusted_pending"], Decimal("1.00"))
+        raw_spend = miner.gettransaction(txid)["hex"]
 
-        pending = receiver.getbalances()["mine"]["untrusted_pending"]
+        self.log.info("Disconnecting the maturity-boundary block")
+        node.invalidateblock(boundary_hash)
+        node.syncwithvalidationinterfacequeue()
+        assert_equal(node.getblockcount(), COINBASE_MATURITY - 1)
+        assert_equal(miner.getbalances()["mine"]["trusted"], Decimal("0.00"))
+        assert_equal(miner.listunspent(), [])
+        assert txid not in node.getrawmempool()
+        result, = node.testmempoolaccept([raw_spend])
+        assert_equal(result["allowed"], False)
+        assert_equal(result["reject-reason"], "bad-txns-premature-spend-of-coinbase")
 
-        assert_equal(
-            pending,
-            Decimal("1.00"),
-        )
+        node.reconsiderblock(boundary_hash)
+        node.syncwithvalidationinterfacequeue()
+        if txid not in node.getrawmempool():
+            assert_equal(node.sendrawtransaction(raw_spend), txid)
 
         #
         # Confirm spend.
@@ -206,6 +155,7 @@ class MercaturaCoinbaseMaturityTest(BitcoinTestFramework):
             miner_address,
         )
 
+        assert_equal(node.getblockcount(), COINBASE_MATURITY + 1)
         assert txid not in node.getrawmempool()
 
         assert_equal(

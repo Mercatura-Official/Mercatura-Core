@@ -202,11 +202,14 @@ class MercaturaCoinbaseTemplateTest(BitcoinTestFramework):
         self.submit_valid_block(node, template, block)
         self.assert_allocations(wallets, addresses, block, allocations, confirmations=1, mature=False)
 
-        self.log.info("Checking maturity at depths 100 and 101")
-        self.mine_blocks_batched(node, COINBASE_MATURITY - 1)
+        self.log.info("Checking maturity at depths 99, 100 and 101")
+        self.mine_blocks_batched(node, COINBASE_MATURITY - 2)
+        self.assert_allocations(wallets, addresses, block, allocations,
+                                confirmations=COINBASE_MATURITY - 1, mature=False)
+        self.mine_blocks_batched(node, 1)
         assert_equal(node.getblockcount(), template["height"] + COINBASE_MATURITY - 1)
         self.assert_allocations(wallets, addresses, block, allocations,
-                                confirmations=COINBASE_MATURITY, mature=False)
+                                confirmations=COINBASE_MATURITY, mature=True)
         self.mine_blocks_batched(node, 1)
         assert_equal(node.getblockcount(), template["height"] + COINBASE_MATURITY)
         self.assert_allocations(wallets, addresses, block, allocations,

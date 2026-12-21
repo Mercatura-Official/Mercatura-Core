@@ -5404,7 +5404,9 @@ int CWallet::GetTxBlocksToMaturity(const CWalletTx& wtx) const
     }
     int chain_depth = GetTxDepthInMainChain(wtx);
     assert(chain_depth >= 0); // coinbase tx should not be conflicted
-    return std::max(0, (COINBASE_MATURITY+1) - chain_depth);
+    // Wallet spends are first eligible for the next candidate block. Its
+    // height minus the coinbase height is the current confirmation depth.
+    return std::max(0, COINBASE_MATURITY - chain_depth);
 }
 
 bool CWallet::IsTxImmatureCoinBase(const CWalletTx& wtx) const
