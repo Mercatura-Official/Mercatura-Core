@@ -5,6 +5,7 @@
 #include <wallet/dump.h>
 
 #include <common/args.h>
+#include <streams.h>
 #include <util/fs.h>
 #include <util/translation.h>
 #include <wallet/wallet.h>
@@ -36,74 +37,66 @@ bool DumpWallet(const ArgsManager& args, WalletDatabase& db, bilingual_str& erro
         error = strprintf(_("File %s already exists. If you are sure this is what you want, move it out of the way first."), fs::PathToString(path));
         return false;
     }
-    std::ofstream dump_file;
-    dump_file.open(path.std_path());
-    if (dump_file.fail()) {
+    AutoFile dump_file{fsbridge::fopen(path, "wx")};
+    if (dump_file.IsNull()) {
         error = strprintf(_("Unable to open %s for writing"), fs::PathToString(path));
         return false;
     }
 
-    HashWriter hasher{};
+    const auto write_dump = [&]() {
+        auto batch = db.MakeBatch();
+        auto cursor = batch->GetNewCursor();
+        if (!cursor) {
+            error = _("Error: Couldn't create cursor into database");
+            return false;
+        }
 
-    std::unique_ptr<DatabaseBatch> batch = db.MakeBatch();
+        HashWriter hasher{};
+        const auto write_line = [&](const std::string& line) {
+            dump_file.write(std::as_bytes(std::span{line}));
+            hasher << std::span{line};
+        };
+        write_line(strprintf("%s,%u\n", DUMP_MAGIC, DUMP_VERSION));
+        const std::string format{db.Format()};
+        write_line(strprintf("format,%s\n", format == "bdb_ro" ? "bdb" : format));
 
-    bool ret = true;
-    std::unique_ptr<DatabaseCursor> cursor = batch->GetNewCursor();
-    if (!cursor) {
-        error = _("Error: Couldn't create cursor into database");
-        ret = false;
-    }
-
-    // Write out a magic string with version
-    std::string line = strprintf("%s,%u\n", DUMP_MAGIC, DUMP_VERSION);
-    dump_file.write(line.data(), line.size());
-    hasher << std::span{line};
-
-    // Write out the file format
-    std::string format = db.Format();
-    // BDB files that are opened using BerkeleyRODatabase have its format as "bdb_ro"
-    // We want to override that format back to "bdb"
-    if (format == "bdb_ro") {
-        format = "bdb";
-    }
-    line = strprintf("%s,%s\n", "format", format);
-    dump_file.write(line.data(), line.size());
-    hasher << std::span{line};
-
-    if (ret) {
-
-        // Read the records
         while (true) {
             DataStream ss_key{};
             DataStream ss_value{};
             DatabaseCursor::Status status = cursor->Next(ss_key, ss_value);
             if (status == DatabaseCursor::Status::DONE) {
-                ret = true;
                 break;
             } else if (status == DatabaseCursor::Status::FAIL) {
                 error = _("Error reading next record from wallet database");
-                ret = false;
-                break;
+                return false;
             }
-            std::string key_str = HexStr(ss_key);
-            std::string value_str = HexStr(ss_value);
-            line = strprintf("%s,%s\n", key_str, value_str);
-            dump_file.write(line.data(), line.size());
-            hasher << std::span{line};
+            write_line(strprintf("%s,%s\n", HexStr(ss_key), HexStr(ss_value)));
         }
+        const auto checksum{strprintf("checksum,%s\n", HexStr(hasher.GetHash()))};
+        dump_file.write(std::as_bytes(std::span{checksum}));
+        if (!dump_file.Commit()) {
+            error = strprintf(_("Unable to synchronize wallet dump %s"), fs::PathToString(path));
+            return false;
+        }
+        return true;
+    };
+
+    bool ret{false};
+    try {
+        ret = write_dump();
+    } catch (const std::exception& e) {
+        error = strprintf(_("Unable to write wallet dump %s: %s"), fs::PathToString(path), e.what());
     }
-
-    cursor.reset();
-    batch.reset();
-
-    if (ret) {
-        // Write the hash
-        tfm::format(dump_file, "checksum,%s\n", HexStr(hasher.GetHash()));
-        dump_file.close();
-    } else {
-        // Remove the dumpfile on failure
-        dump_file.close();
-        fs::remove(path);
+    if (dump_file.fclose() != 0 && ret) {
+        error = strprintf(_("Unable to close wallet dump %s"), fs::PathToString(path));
+        ret = false;
+    }
+    if (!ret) {
+        std::error_code remove_error;
+        fs::remove(path, remove_error);
+        if (remove_error) {
+            error += strprintf(_(" Unable to remove incomplete wallet dump %s: %s"), fs::PathToString(path), remove_error.message());
+        }
     }
 
     return ret;

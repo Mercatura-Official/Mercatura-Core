@@ -15,6 +15,8 @@ import json
 from pathlib import Path
 import shutil
 import sqlite3
+import subprocess
+import sys
 import time
 
 from mercatura_mercaweave import MercaWeaveTest
@@ -712,6 +714,60 @@ class CustodyTest(MercaWeaveTest):
 
         self.wait_until(complete)
 
+    def verify_encrypted_dump(self, node, psbt, expected):
+        if not self.is_wallet_tool_compiled():
+            return
+
+        node.unloadwallet("vault")
+        root = Path(self.options.tmpdir)
+        dump = root / "encrypted-vault.dump"
+        tool = self.get_binaries().wallet_argv() + [
+            f"-datadir={node.datadir_path}", "-chain=regtest",
+        ]
+        cmd = tool + ["-wallet=vault", f"-dumpfile={dump}", "dump"]
+        subprocess.run(cmd, check=True, capture_output=True)
+        digest = hashlib.sha256(dump.read_bytes()).digest()
+        exists = subprocess.run(cmd, capture_output=True, text=True)
+        assert_equal(exists.returncode, 1)
+        assert "already exists" in exists.stderr
+        assert_equal(hashlib.sha256(dump.read_bytes()).digest(), digest)
+
+        if sys.platform == "linux":
+            failed_dump = root / "incomplete-vault.dump"
+            limiter = (
+                "import os, resource, signal, sys; "
+                "signal.signal(signal.SIGXFSZ, signal.SIG_IGN); "
+                "limit = int(sys.argv[1]); "
+                "resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit)); "
+                "os.execv(sys.argv[2], sys.argv[2:])"
+            )
+            for limit in [256, dump.stat().st_size - 10]:
+                failed = subprocess.run(
+                    [sys.executable, "-c", limiter, str(limit), *tool,
+                     "-wallet=vault", f"-dumpfile={failed_dump}", "dump"],
+                    capture_output=True, text=True,
+                )
+                assert_equal(failed.returncode, 1)
+                assert "wallet dump" in failed.stderr
+                assert not failed_dump.exists()
+
+        subprocess.run(
+            tool + ["-wallet=dump-restored", f"-dumpfile={dump}", "createfromdump"],
+            check=True, capture_output=True,
+        )
+        node.loadwallet("dump-restored")
+        restored = node.get_wallet_rpc("dump-restored")
+        assert_equal(restored.getwalletinfo()["unlocked_until"], 0)
+        self.reject("dump-restored-locked-wallet-cannot-sign", restored.walletprocesspsbt, psbt)
+        restored.walletpassphrase(PASS, 600)
+        self.wait_for_recovery(restored)
+        assert_equal(restored.getbalance(), expected)
+        signed, _ = self.finish(restored, psbt)
+        assert node.testmempoolaccept([signed])[0]["allowed"]
+        node.unloadwallet("dump-restored")
+        node.loadwallet("vault", load_on_startup=True)
+        self.record("encrypted-dump-restores-native-and-grouped-signing")
+
     def recovery(self, alice, reward, recipient):
         node, relay, cold = self.nodes
         node.createwallet("vault", load_on_startup=True)
@@ -754,6 +810,7 @@ class CustodyTest(MercaWeaveTest):
         signed, _ = self.finish(vault, funded["psbt"])
         assert node.testmempoolaccept([signed])[0]["allowed"]
         vault.walletlock()
+        self.verify_encrypted_dump(node, funded["psbt"], expected)
         self.restart_node(0)
         self.connect_nodes(0, 1)
         self.sync_all()
