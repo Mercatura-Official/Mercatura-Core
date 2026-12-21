@@ -48,10 +48,10 @@ void AddInputs(CMutableTransaction& rawTx, const UniValue& inputs_in, bool rbf);
 UniValue NormalizeOutputs(const UniValue& outputs_in);
 
 /** Parse normalized outputs into destination, amount tuples */
-std::vector<std::pair<CTxDestination, CAmount>> ParseOutputs(const UniValue& outputs);
+std::vector<std::pair<CTxDestination, CAmount>> ParseOutputs(const UniValue& outputs, bool allow_repeated_destinations = false);
 
 /** Normalize, parse, and add outputs to the transaction */
-void AddOutputs(CMutableTransaction& rawTx, const UniValue& outputs_in);
+void AddOutputs(CMutableTransaction& rawTx, const UniValue& outputs_in, bool allow_repeated_destinations = false);
 
 /** Create a transaction from univalue parameters */
 CMutableTransaction ConstructTransaction(const UniValue& inputs_in, const UniValue& outputs_in, const UniValue& locktime, std::optional<bool> rbf, uint32_t version);

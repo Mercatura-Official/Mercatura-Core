@@ -101,7 +101,7 @@ static std::vector<RPCArg> CreateTxDoc()
             },
         },
         {"outputs", RPCArg::Type::ARR, RPCArg::Optional::NO, "The outputs specified as key-value pairs.\n"
-                "Each key may only appear once, i.e. there can only be one 'data' output, and no address may be duplicated.\n"
+                "An ordered array may repeat payment destinations. Object keys must be unique. There can only be one 'data' output.\n"
                 "At least one output of either type must be specified.\n"
                 "For compatibility reasons, a dictionary, which holds the key-value pairs directly, is also\n"
                 "                             accepted as second parameter.",

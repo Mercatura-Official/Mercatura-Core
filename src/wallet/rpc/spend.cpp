@@ -75,6 +75,9 @@ std::set<int> InterpretSubtractFeeFromOutputInstructions(const UniValue& sffo_in
         if (sffo.isStr()) {
             auto it = find(destinations.begin(), destinations.end(), sffo.get_str());
             if (it == destinations.end()) throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("Invalid parameter 'subtract fee from output', destination %s not found in tx outputs", sffo.get_str()));
+            if (std::find(it + 1, destinations.end(), sffo.get_str()) != destinations.end()) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Ambiguous fee subtraction destination. Specify the output index.");
+            }
             pos = it - destinations.begin();
         } else if (sffo.isNum()) {
             pos = sffo.getInt<int>();
@@ -1183,7 +1186,7 @@ RPCHelpMan send()
         "\nSend a transaction.\n",
         {
             {"outputs", RPCArg::Type::ARR, RPCArg::Optional::NO, "The outputs specified as key-value pairs.\n"
-                    "Each key may only appear once, i.e. there can only be one 'data' output, and no address may be duplicated.\n"
+                    "An ordered array may repeat payment destinations. Object keys must be unique. There can only be one 'data' output.\n"
                     "At least one output of either type must be specified.\n"
                     "For convenience, a dictionary, which holds the key-value pairs directly, is also accepted.",
                 OutputsDoc(),
@@ -1275,7 +1278,7 @@ RPCHelpMan send()
             UniValue outputs(UniValue::VOBJ);
             outputs = NormalizeOutputs(request.params[0]);
             std::vector<CRecipient> recipients = CreateRecipients(
-                    ParseOutputs(outputs),
+                    ParseOutputs(outputs, request.params[0].isArray()),
                     InterpretSubtractFeeFromOutputInstructions(options["subtract_fee_from_outputs"], outputs.getKeys())
             );
             CCoinControl coin_control;
@@ -1705,7 +1708,7 @@ RPCHelpMan walletcreatefundedpsbt()
                         },
                         },
                     {"outputs", RPCArg::Type::ARR, RPCArg::Optional::NO, "The outputs specified as key-value pairs.\n"
-                            "Each key may only appear once, i.e. there can only be one 'data' output, and no address may be duplicated.\n"
+                            "An ordered array may repeat payment destinations. Object keys must be unique. There can only be one 'data' output.\n"
                             "At least one output of either type must be specified.\n"
                             "For compatibility reasons, a dictionary, which holds the key-value pairs directly, is also\n"
                             "accepted as second parameter.",
@@ -1780,7 +1783,7 @@ RPCHelpMan walletcreatefundedpsbt()
     UniValue outputs(UniValue::VOBJ);
     outputs = NormalizeOutputs(request.params[1]);
     std::vector<CRecipient> recipients = CreateRecipients(
-            ParseOutputs(outputs),
+            ParseOutputs(outputs, request.params[1].isArray()),
             InterpretSubtractFeeFromOutputInstructions(options["subtractFeeFromOutputs"], outputs.getKeys())
     );
     // Automatically select coins, unless at least one is manually selected. Can
