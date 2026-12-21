@@ -547,7 +547,7 @@ BOOST_AUTO_TEST_CASE(pcp_ipv4_fail_no_resources)
 // PCP IPv4 failure (test NATPMP downgrade scenario).
 BOOST_AUTO_TEST_CASE(pcp_ipv4_fail_unsupported_version)
 {
-    const std::vector<TestOp> script{
+    std::vector<TestOp> script{
         {
             0ms, TestOp::SEND,
             {
@@ -578,6 +578,13 @@ BOOST_AUTO_TEST_CASE(pcp_ipv4_fail_unsupported_version)
     MappingError* err = std::get_if<MappingError>(&res);
     BOOST_REQUIRE(err);
     BOOST_CHECK_EQUAL(*err, MappingError::UNSUPP_VERSION);
+
+    // A different 16-bit result with the same low byte must not trigger fallback.
+    script.back().data.at(2) = 0x01;
+    res = PCPRequestPortMap(TEST_NONCE, default_gateway_ipv4, bind_any_ipv4, 1234, 1000, g_interrupt, 1, 1000ms);
+    err = std::get_if<MappingError>(&res);
+    BOOST_REQUIRE(err);
+    BOOST_CHECK_EQUAL(*err, MappingError::NETWORK_ERROR);
 }
 
 // NAT-PMP IPv4 protocol error scenarii.
