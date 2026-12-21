@@ -17,7 +17,6 @@ from test_framework.blocktools import (
 from test_framework.messages import CTxOut, tx_from_hex
 from test_framework.script import CScript
 from test_framework.test_framework import BitcoinTestFramework
-from test_framework.test_node import ErrorMatch
 from test_framework.util import MCA_BASE_UNITS_PER_COIN, assert_equal
 
 
@@ -287,8 +286,7 @@ class MercaturaCoinbaseTemplateTest(BitcoinTestFramework):
         self.stop_node(0)
         node.assert_start_raises_init_error(
             extra_args=["-blockmaxsize=1999"],
-            expected_msg="Block reservation (2000 bytes) exceeds the block template maximum (1999 bytes)",
-            match=ErrorMatch.PARTIAL_REGEX,
+            expected_msg="Error: Block reservation (2000 bytes) exceeds the block template maximum (1999 bytes)",
         )
         self.start_node(0, extra_args=["-blockmaxsize=2000", "-blockreservedsize=2000"])
         minimum = node.getblocktemplate(NORMAL_GBT_REQUEST_PARAMS)

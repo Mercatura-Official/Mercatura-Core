@@ -16,11 +16,12 @@ class MercaturaPrivateBroadcastTest(BitcoinTestFramework):
     def set_test_params(self):
         self.num_nodes = 2
         self.setup_clean_chain = True
+        self.disable_autoconnect = False
         self.uses_wallet = True
         self.wallet_names = []
         self.proxy = None
-        args = ["-pqp2p=required", "-mercaweaveheight=0", "-keypool=5", "-connect=0"]
-        self.extra_args = [args.copy(), args.copy()]
+        args = ["-pqp2p=required", "-mercaweaveheight=0", "-keypool=5"]
+        self.extra_args = [args + ["-maxconnections=0"], args + ["-connect=0"]]
 
     def skip_test_if_missing_module(self):
         self.skip_if_no_wallet()
