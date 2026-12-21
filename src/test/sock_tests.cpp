@@ -263,7 +263,7 @@ BOOST_AUTO_TEST_CASE(wait_connection_error)
             return;
         }
         Sock::Event occurred{};
-        BOOST_REQUIRE(client.Wait(5s, Sock::RECV | Sock::SEND, &occurred));
+        BOOST_REQUIRE(client.Wait(5s, Sock::RECV | Sock::SEND | Sock::ERR, &occurred));
         BOOST_REQUIRE(occurred & (Sock::RECV | Sock::SEND | Sock::ERR));
         int error{};
         socklen_t len{sizeof(error)};

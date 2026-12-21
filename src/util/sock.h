@@ -149,18 +149,18 @@ public:
     static constexpr Event SEND = 0b010;
 
     /**
-     * Ignored if passed to `Wait()`, but could be set in the occurred events if an
-     * exceptional condition has occurred on the socket or if it has been disconnected.
+     * With poll, an error or hangup can be reported even when ERR was omitted.
+     * With select, ERR opts into monitoring the exception set. Request it
+     * while establishing a nonblocking connection, as required by Windows.
      */
     static constexpr Event ERR = 0b100;
 
     /**
      * Wait for readiness for input (recv) or output (send).
      * @param[in] timeout Wait this much for at least one of the requested events to occur.
-     * @param[in] requested Wait for those events, bitwise-or of `RECV` and `SEND`.
+     * @param[in] requested Bitwise-or of `RECV`, `SEND` and optional `ERR`.
      * @param[out] occurred If not nullptr and the function returns `true`, then this
-     * indicates which of the requested events occurred (`ERR` will be added, even if
-     * not requested, if an exceptional event occurs on the socket).
+     * indicates which events occurred. Poll may report `ERR` without a request.
      * A timeout is indicated by return value of `true` and `occurred` being set to 0.
      * @return true on success (or timeout, if `occurred` of 0 is returned), false otherwise
      */

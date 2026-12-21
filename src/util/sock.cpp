@@ -214,12 +214,15 @@ bool Sock::WaitMany(std::chrono::milliseconds timeout, EventsPerSock& events_per
         const auto& s = sock->m_socket;
         if (events.requested & RECV) {
             FD_SET(s, &recv);
-            FD_SET(s, &err);
         }
         if (events.requested & SEND) {
             FD_SET(s, &send);
         }
-        if (events.requested & (RECV | SEND)) {
+        if (events.requested & ERR) {
+            // Windows reports failed nonblocking connections in this set.
+            FD_SET(s, &err);
+        }
+        if (events.requested & (RECV | SEND | ERR)) {
             socket_max = std::max(socket_max, s);
         }
     }
