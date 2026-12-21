@@ -453,6 +453,11 @@ class ProxyTest(BitcoinTestFramework):
         msg = "Error: Unrecognized network in -proxy='127.0.0.1:9050=foo': 'foo'"
         self.nodes[1].assert_start_raises_init_error(expected_msg=msg)
 
+        self.nodes[1].extra_args = ["-proxy=127.0.0.1:9050=tor"]
+        self.nodes[1].assert_start_raises_init_error(
+            expected_msg="Error: Unrecognized network in -proxy='127.0.0.1:9050=tor': 'tor'",
+        )
+
         self.log.info("Test passing proxy only for IPv6")
         self.start_node(1, extra_args=["-proxy=127.6.6.6:6666=ipv6"])
         nets = networks_dict(self.nodes[1].getnetworkinfo())
