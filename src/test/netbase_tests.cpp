@@ -78,6 +78,25 @@ BOOST_AUTO_TEST_CASE(netbase_properties)
 
 }
 
+BOOST_AUTO_TEST_CASE(rfc9637_documentation_prefix)
+{
+    for (const auto* ip : {"3fff::", "3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff"}) {
+        const auto addr{ResolveIP(ip)};
+        BOOST_CHECK(addr.IsIPv6());
+        BOOST_CHECK(addr.IsRFC9637());
+        BOOST_CHECK(!addr.IsValid());
+        BOOST_CHECK(!addr.IsRoutable());
+        BOOST_CHECK_EQUAL(addr.GetNetwork(), NET_UNROUTABLE);
+    }
+    for (const auto* ip : {"3ffe:ffff:ffff:ffff:ffff:ffff:ffff:ffff", "3fff:1000::"}) {
+        const auto addr{ResolveIP(ip)};
+        BOOST_CHECK(!addr.IsRFC9637());
+        BOOST_CHECK(addr.IsValid());
+        BOOST_CHECK(addr.IsRoutable());
+        BOOST_CHECK_EQUAL(addr.GetNetwork(), NET_IPV6);
+    }
+}
+
 bool static TestSplitHost(const std::string& test, const std::string& host, uint16_t port, bool validPort=true)
 {
     std::string hostOut;

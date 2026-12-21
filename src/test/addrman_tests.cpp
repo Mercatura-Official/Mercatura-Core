@@ -17,6 +17,7 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -1079,6 +1080,33 @@ BOOST_AUTO_TEST_CASE(load_addrman)
     BOOST_CHECK(addrman2.Size() == 0);
     ReadFromStream(addrman2, ssPeers2);
     BOOST_CHECK(addrman2.Size() == 3);
+}
+
+BOOST_AUTO_TEST_CASE(load_addrman_rfc9637_documentation_address)
+{
+    const CNetAddr source{ResolveIP("252.5.1.1")};
+    const CAddress retained{ResolveService("2600::beef", 8333), NODE_NONE};
+    const CAddress replaced{ResolveService("3fff:1000::b00c", 8333), NODE_NONE};
+    const auto original{replaced.GetAddrBytes()};
+    const auto documentation{ResolveIP("3fff:fff::b00c").GetAddrBytes()};
+    const auto old_bytes{std::as_bytes(std::span{original})};
+    const auto new_bytes{std::as_bytes(std::span{documentation})};
+    for (const bool tried : {false, true}) {
+        AddrMan addrman{EMPTY_NETGROUPMAN, DETERMINISTIC, GetCheckRatio(m_node)};
+        BOOST_REQUIRE(addrman.Add({retained, replaced}, source));
+        BOOST_REQUIRE_EQUAL(addrman.Size(), 2U);
+        if (tried) BOOST_REQUIRE(addrman.Good(replaced));
+
+        auto serialized{AddrmanToStream(addrman)};
+        // Model a peers.dat written before the documentation range was excluded.
+        const auto found{std::search(serialized.begin(), serialized.end(), old_bytes.begin(), old_bytes.end())};
+        BOOST_REQUIRE(found != serialized.end());
+        std::copy(new_bytes.begin(), new_bytes.end(), found);
+
+        AddrMan reloaded{EMPTY_NETGROUPMAN, DETERMINISTIC, GetCheckRatio(m_node)};
+        ReadFromStream(reloaded, serialized);
+        BOOST_CHECK_EQUAL(reloaded.Size(), 1U);
+    }
 }
 
 // Produce a corrupt peers.dat that claims 20 addrs when it only has one addr.

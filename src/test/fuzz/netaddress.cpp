@@ -58,6 +58,9 @@ FUZZ_TARGET(netaddress)
     if (net_addr.IsRFC3849() || net_addr.IsRFC3964() || net_addr.IsRFC4380() || net_addr.IsRFC4843() || net_addr.IsRFC7343() || net_addr.IsRFC4862() || net_addr.IsRFC6052() || net_addr.IsRFC6145()) {
         assert(net_addr.IsIPv6());
     }
+    if (net_addr.IsRFC9637()) {
+        assert(net_addr.IsIPv6() && !net_addr.IsValid() && !net_addr.IsRoutable());
+    }
     (void)net_addr.IsRFC3927();
     (void)net_addr.IsRFC3964();
     if (net_addr.IsRFC4193()) {

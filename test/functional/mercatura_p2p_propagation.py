@@ -38,6 +38,11 @@ class MercaturaP2PPropagationTest(BitcoinTestFramework):
         node0 = self.nodes[0]
         node1 = self.nodes[1]
 
+        assert_equal(node0.addpeeraddress(address="3fff:abc::1", port=8333),
+                     {"success": False, "error": "failed-adding-to-new"})
+        assert_equal(node0.addpeeraddress(address="3fff:1000::1", port=8333), {"success": True})
+        assert_equal([a["address"] for a in node0.getnodeaddresses(0, "ipv6")], ["3fff:1000::1"])
+
         self.log.info("Creating native PQ wallets on both nodes")
 
         node0.createwallet(wallet_name="sender")
