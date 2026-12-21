@@ -42,9 +42,10 @@ BOOST_AUTO_TEST_CASE(validation_chainstate_resize_caches)
         LOCK(::cs_main);
         const auto outpoint = AddTestCoin(m_rng, c1.CoinsTip());
 
-        // Set a meaningless bestblock value in the coinsview cache - otherwise we won't
-        // flush during ResizecoinsCaches() and will subsequently hit an assertion.
-        c1.CoinsTip().SetBestBlock(m_rng.rand256());
+        // Cache resizing flushes coins to the database. Use the indexed
+        // genesis block as the checkpoint recorded by the flush.
+        const uint256& best_block{Params().GenesisBlock().GetHash()};
+        c1.CoinsTip().SetBestBlock(best_block);
 
         BOOST_CHECK(c1.CoinsTip().HaveCoinInCache(outpoint));
 
@@ -63,6 +64,9 @@ BOOST_AUTO_TEST_CASE(validation_chainstate_resize_caches)
 
         // The view cache should be empty since we had to destruct to downsize.
         BOOST_CHECK(!c1.CoinsTip().HaveCoinInCache(outpoint));
+        const auto* flushed{c1.GetLastFlushedBlock()};
+        BOOST_REQUIRE(flushed);
+        BOOST_CHECK(flushed->GetBlockHash() == best_block);
     }
 }
 
