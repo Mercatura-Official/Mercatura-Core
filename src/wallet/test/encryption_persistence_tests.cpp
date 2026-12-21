@@ -214,6 +214,89 @@ void CheckInitialEncryptionFailure(const fs::path& path, interfaces::Chain* chai
 
 BOOST_FIXTURE_TEST_SUITE(encryption_persistence_tests, WalletTestingSetup)
 
+BOOST_AUTO_TEST_CASE(descriptor_key_write_retry_and_reload)
+{
+    for (const bool encrypted : {false, true}) {
+        const auto path{m_path_root / (encrypted ? "encrypted-key-write" : "plaintext-key-write")};
+        auto database = std::make_unique<EncryptionFaultDatabase>(OpenEncryptionDatabase(path));
+        auto& control = database->control;
+        auto wallet = std::make_unique<CWallet>(m_node.chain.get(), "descriptor-key", std::move(database));
+        WITH_LOCK(wallet->cs_wallet, wallet->SetWalletFlag(WALLET_FLAG_DESCRIPTORS));
+        if (encrypted) {
+            BOOST_REQUIRE(wallet->EncryptWallet(OLD_PASSPHRASE));
+            BOOST_REQUIRE(wallet->Unlock(OLD_PASSPHRASE));
+        }
+        const auto key{GenerateRandomKey()};
+        const auto pubkey{key.GetPubKey()};
+        auto* descriptor = CreateDescriptor(*wallet, "wpkh(" + HexStr(pubkey) + ")", true);
+        const auto id{descriptor->GetID()};
+        const auto& type = encrypted ? DBKeys::WALLETDESCRIPTORCKEY : DBKeys::WALLETDESCRIPTORKEY;
+        const auto record{std::make_pair(type, std::make_pair(id, pubkey))};
+        const auto fail_add = [&](EncryptionFault fault, const std::string& record_type) {
+            control.fault = fault;
+            control.record = record_type;
+            BOOST_CHECK_THROW(descriptor->AddDescriptorKey(key, pubkey), std::runtime_error);
+            BOOST_CHECK(control.fault == EncryptionFault::NONE);
+            BOOST_CHECK(!descriptor->HavePrivateKeys());
+            BOOST_CHECK(!wallet->GetDatabase().MakeBatch()->Exists(record));
+        };
+        fail_add(EncryptionFault::WRITE, type);
+        if (encrypted) fail_add(EncryptionFault::ERASE, DBKeys::WALLETDESCRIPTORKEY);
+        fail_add(EncryptionFault::COMMIT, {});
+        fail_add(EncryptionFault::ABORT_THROW, type);
+
+        descriptor->AddDescriptorKey(key, pubkey);
+        BOOST_CHECK(descriptor->HavePrivateKeys());
+        BOOST_CHECK(wallet->GetDatabase().MakeBatch()->Exists(record));
+        wallet.reset();
+
+        CWallet reloaded{m_node.chain.get(), "reloaded", OpenEncryptionDatabase(path)};
+        bilingual_str error;
+        std::vector<bilingual_str> warnings;
+        BOOST_REQUIRE_MESSAGE(reloaded.PopulateWalletFromDB(error, warnings) == DBErrors::LOAD_OK, error.original);
+        if (encrypted) BOOST_REQUIRE(reloaded.Unlock(OLD_PASSPHRASE));
+        auto* loaded = dynamic_cast<DescriptorScriptPubKeyMan*>(reloaded.GetScriptPubKeyMan(id));
+        BOOST_REQUIRE(loaded);
+        BOOST_CHECK(WITH_LOCK(loaded->cs_desc_man, return loaded->GetKey(pubkey.GetID())) == key);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(descriptor_key_caller_transaction)
+{
+    auto database = std::make_unique<EncryptionFaultDatabase>(OpenEncryptionDatabase(m_path_root / "descriptor-key-outer"));
+    auto& control = database->control;
+    CWallet wallet{m_node.chain.get(), "descriptor-outer", std::move(database)};
+    LOCK(wallet.cs_wallet);
+    wallet.SetWalletFlag(WALLET_FLAG_DESCRIPTORS);
+    CExtKey master;
+    master.SetSeed(GenerateRandomKey());
+    const auto pubkey{master.key.GetPubKey()};
+
+    for (const bool commit : {false, true}) {
+        DescriptorScriptPubKeyMan descriptor{wallet, /*keypool_size=*/1};
+        WalletBatch batch{wallet.GetDatabase()};
+        BOOST_REQUIRE(batch.TxnBegin());
+        BOOST_REQUIRE(descriptor.SetupDescriptorGeneration(batch, master, OutputType::BECH32, /*internal=*/false));
+        BOOST_CHECK_EQUAL(descriptor.GetScriptPubKeys().size(), 1U);
+        BOOST_CHECK(!descriptor.HavePrivateKeys());
+
+        if (commit) {
+            BOOST_REQUIRE(batch.TxnCommit());
+        } else {
+            control.fault = EncryptionFault::COMMIT;
+            BOOST_CHECK(!batch.TxnCommit());
+            BOOST_CHECK(!descriptor.HavePrivateKeys());
+            control.fault = EncryptionFault::ABORT;
+            BOOST_CHECK(!batch.TxnAbort());
+            BOOST_CHECK(!descriptor.HavePrivateKeys());
+            BOOST_REQUIRE(batch.TxnAbort());
+        }
+        BOOST_CHECK_EQUAL(descriptor.HavePrivateKeys(), commit);
+        const auto record{std::make_pair(DBKeys::WALLETDESCRIPTORKEY, std::make_pair(descriptor.GetID(), pubkey))};
+        BOOST_CHECK_EQUAL(wallet.GetDatabase().MakeBatch()->Exists(record), commit);
+    }
+}
+
 BOOST_AUTO_TEST_CASE(passphrase_master_key_write_failure)
 {
     const auto path = m_path_root / "passphrase-write-failure";

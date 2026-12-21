@@ -606,8 +606,10 @@ std::optional<MigrationData> LegacyDataSPKM::MigrateToDescriptor()
 
         // Make the DescriptorScriptPubKeyMan and get the scriptPubKeys
         auto desc_spk_man = std::make_unique<DescriptorScriptPubKeyMan>(m_storage, w_desc, /*keypool_size=*/0);
-        WITH_LOCK(desc_spk_man->cs_desc_man, desc_spk_man->AddDescriptorKeyWithDB(batch, key, key.GetPubKey()));
-        desc_spk_man->TopUpWithDB(batch);
+        if (!WITH_LOCK(desc_spk_man->cs_desc_man, return desc_spk_man->AddDescriptorKeyWithDB(batch, key, key.GetPubKey()))) {
+            return std::nullopt;
+        }
+        if (!desc_spk_man->TopUpWithDB(batch, /*size=*/0, {{keyid, key}})) return std::nullopt;
         auto desc_spks = desc_spk_man->GetScriptPubKeys();
 
         // Remove the scriptPubKeys from our current set
@@ -655,8 +657,11 @@ std::optional<MigrationData> LegacyDataSPKM::MigrateToDescriptor()
 
             // Make the DescriptorScriptPubKeyMan and get the scriptPubKeys
             auto desc_spk_man = std::make_unique<DescriptorScriptPubKeyMan>(m_storage, w_desc, /*keypool_size=*/0);
-            WITH_LOCK(desc_spk_man->cs_desc_man, desc_spk_man->AddDescriptorKeyWithDB(batch, master_key.key, master_key.key.GetPubKey()));
-            desc_spk_man->TopUpWithDB(batch);
+            const auto pubkey{master_key.key.GetPubKey()};
+            if (!WITH_LOCK(desc_spk_man->cs_desc_man, return desc_spk_man->AddDescriptorKeyWithDB(batch, master_key.key, pubkey))) {
+                return std::nullopt;
+            }
+            if (!desc_spk_man->TopUpWithDB(batch, /*size=*/0, {{pubkey.GetID(), master_key.key}})) return std::nullopt;
             auto desc_spks = desc_spk_man->GetScriptPubKeys();
 
             // Remove the scriptPubKeys from our current set
@@ -731,14 +736,18 @@ std::optional<MigrationData> LegacyDataSPKM::MigrateToDescriptor()
             // Make the DescriptorScriptPubKeyMan and get the scriptPubKeys
             WalletDescriptor w_desc(std::move(desc), creation_time, 0, 0, 0);
             auto desc_spk_man = std::make_unique<DescriptorScriptPubKeyMan>(m_storage, w_desc, /*keypool_size=*/0);
+            DescriptorScriptPubKeyMan::KeyMap migration_keys;
             for (const auto& keyid : privkeyids) {
                 CKey key;
                 if (!GetKey(keyid, key)) {
                     continue;
                 }
-                WITH_LOCK(desc_spk_man->cs_desc_man, desc_spk_man->AddDescriptorKeyWithDB(batch, key, key.GetPubKey()));
+                if (!WITH_LOCK(desc_spk_man->cs_desc_man, return desc_spk_man->AddDescriptorKeyWithDB(batch, key, key.GetPubKey()))) {
+                    return std::nullopt;
+                }
+                migration_keys.emplace(keyid, std::move(key));
             }
-            desc_spk_man->TopUpWithDB(batch);
+            if (!desc_spk_man->TopUpWithDB(batch, /*size=*/0, migration_keys)) return std::nullopt;
             auto desc_spks_set = desc_spk_man->GetScriptPubKeys();
             desc_spks.insert(desc_spks.end(), desc_spks_set.begin(), desc_spks_set.end());
 
@@ -1012,7 +1021,7 @@ bool DescriptorScriptPubKeyMan::TopUp(unsigned int size)
     return res;
 }
 
-bool DescriptorScriptPubKeyMan::TopUpWithDB(WalletBatch& batch, unsigned int size)
+bool DescriptorScriptPubKeyMan::TopUpWithDB(WalletBatch& batch, unsigned int size, const KeyMap& new_keys)
 {
     LOCK(cs_desc_man);
     std::set<CScript> new_spks;
@@ -1035,6 +1044,9 @@ bool DescriptorScriptPubKeyMan::TopUpWithDB(WalletBatch& batch, unsigned int siz
 
     FlatSigningProvider provider;
     provider.keys = GetKeys();
+    // Descriptor generation and migration may need the new keys before commit
+    // to derive hardened children. Keep them local to this signing provider.
+    provider.keys.insert(new_keys.begin(), new_keys.end());
 
     uint256 id = GetID();
     for (int32_t i = m_max_cached_index + 1; i < new_range_end; ++i) {
@@ -1108,8 +1120,10 @@ std::vector<WalletDestination> DescriptorScriptPubKeyMan::MarkUnusedAddresses(co
 void DescriptorScriptPubKeyMan::AddDescriptorKey(const CKey& key, const CPubKey &pubkey)
 {
     LOCK(cs_desc_man);
-    WalletBatch batch(m_storage.GetDatabase());
-    if (!AddDescriptorKeyWithDB(batch, key, pubkey)) {
+    if (HasPrivKey(pubkey.GetID())) return;
+    if (!RunWithinTxn(m_storage.GetDatabase(), "add descriptor key", [&](WalletBatch& batch) EXCLUSIVE_LOCKS_REQUIRED(cs_desc_man) {
+            return AddDescriptorKeyWithDB(batch, key, pubkey);
+        })) {
         throw std::runtime_error(std::string(__func__) + ": writing descriptor private key failed");
     }
 }
@@ -1118,10 +1132,10 @@ bool DescriptorScriptPubKeyMan::AddDescriptorKeyWithDB(WalletBatch& batch, const
 {
     AssertLockHeld(cs_desc_man);
     assert(!m_storage.IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS));
+    assert(batch.HasActiveTxn());
 
     // Check if provided key already exists
-    if (m_map_keys.contains(pubkey.GetID()) ||
-        m_map_crypted_keys.contains(pubkey.GetID())) {
+    if (HasPrivKey(pubkey.GetID())) {
         return true;
     }
 
@@ -1138,12 +1152,27 @@ bool DescriptorScriptPubKeyMan::AddDescriptorKeyWithDB(WalletBatch& batch, const
             return false;
         }
 
-        m_map_crypted_keys[pubkey.GetID()] = make_pair(pubkey, crypted_secret);
-        return batch.WriteCryptedDescriptorKey(GetID(), pubkey, crypted_secret);
+        if (!batch.WriteCryptedDescriptorKey(GetID(), pubkey, crypted_secret)) return false;
+        CryptedKeyMap keys;
+        keys.emplace(pubkey.GetID(), std::make_pair(pubkey, std::move(crypted_secret)));
+        batch.RegisterTxnListener({
+            .on_commit = [this, keys = std::move(keys)]() mutable {
+                LOCK(cs_desc_man);
+                m_map_crypted_keys.merge(keys);
+            },
+            .on_abort = [] {},
+        });
     } else {
-        m_map_keys[pubkey.GetID()] = key;
-        return batch.WriteDescriptorKey(GetID(), pubkey, key.GetPrivKey());
+        if (!batch.WriteDescriptorKey(GetID(), pubkey, key.GetPrivKey())) return false;
+        batch.RegisterTxnListener({
+            .on_commit = [this, keys = KeyMap{{pubkey.GetID(), key}}]() mutable {
+                LOCK(cs_desc_man);
+                m_map_keys.merge(keys);
+            },
+            .on_abort = [] {},
+        });
     }
+    return true;
 }
 
 bool DescriptorScriptPubKeyMan::SetupDescriptorGeneration(WalletBatch& batch, const CExtKey& master_key, OutputType addr_type, bool internal)
@@ -1159,7 +1188,8 @@ bool DescriptorScriptPubKeyMan::SetupDescriptorGeneration(WalletBatch& batch, co
     m_wallet_descriptor = GenerateWalletDescriptor(master_key.Neuter(), addr_type, internal);
 
     // Store the master private key, and descriptor
-    if (!AddDescriptorKeyWithDB(batch, master_key.key, master_key.key.GetPubKey())) {
+    const auto pubkey{master_key.key.GetPubKey()};
+    if (!AddDescriptorKeyWithDB(batch, master_key.key, pubkey)) {
         throw std::runtime_error(std::string(__func__) + ": writing descriptor master private key failed");
     }
     if (!batch.WriteDescriptor(GetID(), m_wallet_descriptor)) {
@@ -1167,7 +1197,9 @@ bool DescriptorScriptPubKeyMan::SetupDescriptorGeneration(WalletBatch& batch, co
     }
 
     // TopUp
-    TopUpWithDB(batch);
+    if (!TopUpWithDB(batch, /*size=*/0, {{pubkey.GetID(), master_key.key}})) {
+        throw std::runtime_error(std::string(__func__) + ": topping up descriptor keypool failed");
+    }
 
     m_storage.UnsetBlankWalletFlag(batch);
     return true;
