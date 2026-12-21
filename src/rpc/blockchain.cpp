@@ -1139,7 +1139,7 @@ static RPCHelpMan pruneblockchain()
         throw JSONRPCError(RPC_MISC_ERROR, "Cannot prune blocks because node is not in prune mode.");
     }
 
-    LOCK(cs_main);
+    WAIT_LOCK(cs_main, lock);
     Chainstate& active_chainstate = chainman.ActiveChainstate();
     CChain& active_chain = active_chainstate.m_chain;
 
@@ -1170,8 +1170,26 @@ static RPCHelpMan pruneblockchain()
         height = chainHeight - MIN_BLOCKS_TO_KEEP;
     }
 
-    PruneBlockFilesManual(active_chainstate, height);
-    return GetPruneHeight(chainman.m_blockman, active_chain).value_or(-1);
+    // An index can be caught up in memory while protecting the files needed
+    // by its durable locator. Let the flush notification advance that locator
+    // before applying the prune locks to this manual request.
+    const NodeContext& node{EnsureAnyNodeContext(request.context)};
+    if (height > 0 && !node.indexes.empty()) {
+        BlockValidationState state;
+        if (!active_chainstate.FlushStateToDisk(state, FlushStateMode::FORCE_SYNC)) {
+            throw JSONRPCError(RPC_DATABASE_ERROR, strprintf("Cannot flush chainstate before pruning: %s", state.ToString()));
+        }
+        if (node.validation_signals) {
+            REVERSE_LOCK(lock, cs_main);
+            node.validation_signals->SyncWithValidationInterfaceQueue();
+        }
+    }
+
+    // A reorganization or snapshot transition can occur while draining
+    // notifications. The current chainstate supplies the prune range.
+    Chainstate& prune_chainstate{chainman.ActiveChainstate()};
+    PruneBlockFilesManual(prune_chainstate, height);
+    return GetPruneHeight(chainman.m_blockman, prune_chainstate.m_chain).value_or(-1);
 },
     };
 }
