@@ -13,6 +13,7 @@
 #include <key_io.h>
 #include <interfaces/chain.h>
 #include <rpc/protocol.h>
+#include <rpc/rawtransaction_util.h>
 #include <rpc/server.h>
 #include <rpc/util.h>
 #include <test/util/setup_common.h>
@@ -61,6 +62,56 @@ public:
 };
 }
 BOOST_FIXTURE_TEST_SUITE(rpc_correctness_tests, RPCWalletSetup)
+
+BOOST_AUTO_TEST_CASE(coinbase_wallet_maturity_boundary)
+{
+    auto w = Wallet();
+    CMutableTransaction reward;
+    reward.vin.resize(1);
+    reward.vout.emplace_back(100, CScript{} << OP_TRUE);
+    const auto hash = Params().GetConsensus().hashGenesisBlock;
+    const CWalletTx confirmed{MakeTransactionRef(reward), TxStateConfirmed{hash, 1, 0}};
+    BOOST_REQUIRE(confirmed.IsCoinBase());
+
+    LOCK(w->cs_wallet);
+    for (const int depth : {99, 100, 101, 99}) {
+        w->SetLastBlockProcessed(depth, hash);
+        BOOST_CHECK_EQUAL(w->GetTxDepthInMainChain(confirmed), depth);
+        BOOST_CHECK_EQUAL(w->GetTxBlocksToMaturity(confirmed), depth == 99 ? 1 : 0);
+        BOOST_CHECK_EQUAL(w->IsTxImmatureCoinBase(confirmed), depth == 99);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(ordered_repeated_destinations)
+{
+    auto w = Wallet();
+    const auto native = WITH_LOCK(w->cs_wallet, return w->GetNewMercaturaPQDestination(false));
+    const auto grouped = WITH_LOCK(w->cs_wallet, return w->GetNewPQGroupDestination("grouped"));
+    BOOST_REQUIRE(native);
+    BOOST_REQUIRE(grouped);
+
+    UniValue outputs{UniValue::VARR};
+    for (const auto& [destination, amount] : std::vector<std::pair<CTxDestination, CAmount>>{
+             {*native, 120}, {*grouped, 130}, {*native, 140}, {*grouped, 150}}) {
+        UniValue out{UniValue::VOBJ};
+        out.pushKV(EncodeDestination(destination), ValueFromAmount(amount));
+        outputs.push_back(std::move(out));
+    }
+    const auto tx = ConstructTransaction(UniValue{UniValue::VARR}, outputs, {}, std::nullopt,
+                                         CTransaction::CURRENT_VERSION);
+    BOOST_REQUIRE_EQUAL(tx.vout.size(), 4U);
+    for (size_t i = 0; i < tx.vout.size(); ++i) {
+        BOOST_CHECK_EQUAL(tx.vout[i].nValue, 120 + 10 * i);
+        BOOST_CHECK(tx.vout[i].scriptPubKey == GetScriptForDestination(i % 2 == 0 ? *native : *grouped));
+    }
+
+    const std::string address = EncodeDestination(*native);
+    UniValue duplicate_object;
+    BOOST_REQUIRE(duplicate_object.read("{\"" + address + "\":1.20,\"" + address + "\":1.40}"));
+    BOOST_CHECK_THROW(ConstructTransaction(UniValue{UniValue::VARR}, duplicate_object, {}, std::nullopt,
+                                           CTransaction::CURRENT_VERSION), UniValue);
+}
+
 BOOST_AUTO_TEST_CASE(history_pagination)
 {
     auto w=Wallet();
