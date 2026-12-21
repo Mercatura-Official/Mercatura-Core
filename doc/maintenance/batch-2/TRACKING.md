@@ -24,24 +24,24 @@ The scope follows the owner’s Batch 2 authorization and the recovered M1-A con
 | BP-016 | Initial pruned startup | Pruned stale-fork startup guard and disk fixture, reorg and storage qualification |
 | BP-017 | Existing chainstate compaction | Chainstate write, compaction, UTXO and emission qualification |
 | BP-018 | Existing private-broadcast proxy preservation | Transport, proxy and private-broadcast regression |
-| BP-019 | Conditional private-broadcast admission | Owner decision required |
+| BP-019 | Owner-approved private-broadcast admission | 512 entries and 32 MiB accounted queue |
 | BP-020 | Existing literal notification substitution | Native notification regression |
 | BP-021 | Existing 32-bit memory option caps | Source invariant, applicable unit and platform qualification |
 | BP-022 | Initial Darwin pipe selection | CMake target selection, Linux symbol and macOS cross-object inspection |
 | BP-023 | Investigation only, ZeroMQ | Optional native and pinned dependency build assessment |
 | BP-024 | Deferred relay backlog | Outside Batch 2 |
-| BP-025 | Conditional private-broadcast retry history | Owner decision required |
+| BP-025 | Owner-approved private-broadcast retry history | 32 attempts with explicit exhaustion and resubmission |
 | BP-026 | Initial peer connection limits | Maximum 2,000 automatic peers, startup and descriptor budget |
 | BP-027 | Initial RFC 9637 IPv6 classification | Prefix boundaries, addrman disk reload and network RPC |
 | BP-028 | Initial Tor proxy help and examples | Scoped and unscoped parser, onion overrides and PQ transport |
-| BP-029 | Conditional mining template options | Owner decision required |
+| BP-029 | Owner-approved mining template options | Startup, next-height templates, IPC validation and serialized-byte boundaries |
 | BP-030 | Deferred parallel prevout prefetch | Outside Batch 2 |
-| BP-031 | Conditional private-broadcast retry eligibility | Owner decision required |
+| BP-031 | Owner-approved private-broadcast retry eligibility | Enqueue, in-flight, completion and acknowledgement state |
 | BP-032 | Initial private-broadcast peer isolation | Same-address tests, explicit disconnection and PQ teardown |
-| BP-033 | Investigation only, Libevent | Host and shipped binary provenance, RPC reachability and release decision |
+| BP-033 | Owner-approved Libevent security correction | Signed 2.1.13-stable, runtime and distribution linkage gates |
 | BP-034 | Investigation only, SQLite | Core workflow remains inapplicable, externally WAL-converted SDK databases remain conditionally exposed |
-| BP-035 | Investigation only, select exceptions | Nonblocking connect readiness and platform-specific qualification, owner decision required for a production port |
-| BP-036 | Conditional index commit durability | Owner decision required |
+| BP-035 | Owner-approved select exceptions | Explicit nonblocking connect readiness and platform qualification |
+| BP-036 | Owner-approved index commit durability | Durable coins ancestry, reorganization, pruning locks and crash recovery |
 | BP-037 | Deferred witness allocation | Outside Batch 2 |
 | BP-038 | Initial NAT-PMP fallback parser | Full 16-bit parse, genuine fallback, PCP success and mapping-disabled regtest |
 

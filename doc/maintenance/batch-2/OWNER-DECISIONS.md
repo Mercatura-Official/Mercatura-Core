@@ -1,6 +1,12 @@
 # Mercatura Maintenance Batch 2 owner decisions
 
-The production work proposed below requires owner approval. Each recommendation is independent except for the three private-broadcast candidates, which share a single lifecycle and accounting model.
+The project owner approved the five packages below during Batch 2. The authorization covers seven candidates and a dependency upgrade limited to Libevent 2.1.13-stable. It retains the original consensus, local-only, and release qualification gates.
+
+The private-broadcast package retains 512 entries, 32 MiB of charged queue memory, 32 attempts per entry and 64 active connections. It reserves one inspection response through HTTP serialization, with each page charged against 8 MiB. Larger legacy requests return RPC error `-38` and pagination guidance. Admission failure returns `-37`. An expired cursor returns `-8` and requires a fresh inspection. A second inspection in the same JSON-RPC batch receives `-38`. Exhausted entries remain visible and abortable until resubmitted or confirmed.
+
+The durable index locator remains in its existing database format. The block filter index restores prior headers by block hash when a height row has moved to another branch, and synchronizes the filter allocation before making displaced filters durable. The output spender index keeps disconnected positions so the older locator remains recoverable after a crash. It filters any returned spender against the active chain. This can retain rows for spent outputs on stale branches. Reopening an index written by this change with earlier software has no qualification for that retained state.
+
+The signed Libevent archive covers the security fixes listed in its 2.1.13-stable changelog, including HTTP trailers, framing and header handling, AF_UNIX addressing, evtag, evrpc, evbuffer, bufferevent and evdns. The source recipes pin its digest. The Windows packaging verifier compares every bundled Libevent DLL against the verified build inputs and checks daemon and Qt imports and dependency placement in both archives. Distributions using a system Libevent need vendor-confirmed patch coverage. The release gate remains open until the actual release archives verify. [Libevent 2.1.13-stable](https://github.com/libevent/libevent/releases/tag/release-2.1.13-stable)
 
 ## BP-019, BP-025 and BP-031 private broadcast
 
