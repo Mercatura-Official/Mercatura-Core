@@ -294,6 +294,18 @@ static void MaybePushAddress(UniValue & entry, const CTxDestination &dest)
     }
 }
 
+struct HistoryPage {
+    size_t skip;
+    size_t count;
+
+    bool SkipEntry()
+    {
+        if (skip == 0) return false;
+        --skip;
+        return true;
+    }
+};
+
 /**
  * List transactions based on the given criteria.
  *
@@ -307,7 +319,7 @@ static void MaybePushAddress(UniValue & entry, const CTxDestination &dest)
 template <class Vec>
 static void ListTransactions(const CWallet& wallet, const CWalletTx& wtx, int nMinDepth, bool fLong,
                              Vec& ret, const std::optional<std::string>& filter_label,
-                             bool include_change = false)
+                             bool include_change = false, HistoryPage* page = nullptr)
     EXCLUSIVE_LOCKS_REQUIRED(wallet.cs_wallet)
 {
     CAmount nFee;
@@ -321,6 +333,7 @@ static void ListTransactions(const CWallet& wallet, const CWalletTx& wtx, int nM
     {
         for (const COutputEntry& s : listSent)
         {
+            if (page && page->SkipEntry()) continue;
             UniValue entry(UniValue::VOBJ);
             MaybePushAddress(entry, s.destination);
             entry.pushKV("category", "send");
@@ -335,6 +348,7 @@ static void ListTransactions(const CWallet& wallet, const CWalletTx& wtx, int nM
                 WalletTxToJSON(wallet, wtx, entry);
             entry.pushKV("abandoned", wtx.isAbandoned());
             ret.push_back(std::move(entry));
+            if (page && ret.size() == page->count) return;
         }
     }
 
@@ -350,6 +364,7 @@ static void ListTransactions(const CWallet& wallet, const CWalletTx& wtx, int nM
             if (filter_label.has_value() && label != filter_label.value()) {
                 continue;
             }
+            if (page && page->SkipEntry()) continue;
             UniValue entry(UniValue::VOBJ);
             MaybePushAddress(entry, r.destination);
             PushParentDescriptors(wallet, wtx.tx->vout.at(r.vout).scriptPubKey, entry);
@@ -375,6 +390,7 @@ static void ListTransactions(const CWallet& wallet, const CWalletTx& wtx, int nM
             if (fLong)
                 WalletTxToJSON(wallet, wtx, entry);
             ret.push_back(std::move(entry));
+            if (page && ret.size() == page->count) return;
         }
     }
 }
@@ -493,31 +509,20 @@ RPCHelpMan listtransactions()
     if (nFrom < 0)
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Negative from");
 
-    const uint64_t count_with_skip{static_cast<uint64_t>(nCount) + static_cast<uint64_t>(nFrom)};
+    HistoryPage page{static_cast<size_t>(nFrom), static_cast<size_t>(nCount)};
     std::vector<UniValue> ret;
     {
         LOCK(pwallet->cs_wallet);
         EnsureWalletAccountingComplete(*pwallet);
 
-        const CWallet::TxItems & txOrdered = pwallet->wtxOrdered;
-
-        // iterate backwards until we have nCount items to return:
-        for (CWallet::TxItems::const_reverse_iterator it = txOrdered.rbegin(); it != txOrdered.rend(); ++it)
-        {
-            CWalletTx *const pwtx = (*it).second;
-            ListTransactions(*pwallet, *pwtx, 0, true, ret, filter_label);
-            if (ret.size() >= count_with_skip) break;
+        const auto& ordered = pwallet->wtxOrdered;
+        for (auto it = ordered.rbegin(); it != ordered.rend() && ret.size() < page.count; ++it) {
+            ListTransactions(*pwallet, *it->second, 0, true, ret, filter_label, /*include_change=*/false, &page);
         }
     }
 
-    // ret is newest to oldest
-
-    const size_t from{std::min<size_t>(nFrom, ret.size())};
-    const size_t count{std::min<size_t>(nCount, ret.size() - from)};
-
-    auto txs_rev_it{std::make_move_iterator(ret.rend())};
     UniValue result{UniValue::VARR};
-    result.push_backV(txs_rev_it - from - count, txs_rev_it - from); // Return oldest to newest
+    result.push_backV(std::make_move_iterator(ret.rbegin()), std::make_move_iterator(ret.rend()));
     return result;
 },
     };
