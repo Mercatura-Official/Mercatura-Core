@@ -1107,9 +1107,6 @@ bool AppInitParameterInteraction(const ArgsManager& args)
                 max_block_size,
                 MERCATURA_MAX_BLOCK_CAPACITY_BYTES)));
         }
-    }
-
-    {
         const auto block_reserved_size = args.GetIntArg("-blockreservedsize", DEFAULT_BLOCK_RESERVED_SIZE);
         if (block_reserved_size > static_cast<int64_t>(MERCATURA_MAX_BLOCK_CAPACITY_BYTES)) {
             return InitError(Untranslated(strprintf(
@@ -1122,6 +1119,11 @@ bool AppInitParameterInteraction(const ArgsManager& args)
                 "Specified -blockreservedsize (%d) is lower than minimum safety value of (%d bytes)",
                 block_reserved_size,
                 MINIMUM_BLOCK_RESERVED_SIZE)));
+        }
+        try {
+            node::CheckBlockTemplateSize(max_block_size, block_reserved_size);
+        } catch (const node::BlockTemplateSizeError& error) {
+            return InitError(Untranslated(error.what()));
         }
     }
 

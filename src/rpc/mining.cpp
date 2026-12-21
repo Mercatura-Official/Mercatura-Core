@@ -1047,7 +1047,11 @@ static RPCHelpMan getblocktemplate()
         // a delay to each getblocktemplate call. This differs from typical
         // long-lived IPC usage, where the overhead is paid only when creating
         // the initial template.
-        block_template = miner.createNewBlock({.include_dummy_extranonce = true}, /*cooldown=*/false);
+        try {
+            block_template = miner.createNewBlock({.include_dummy_extranonce = true}, /*cooldown=*/false);
+        } catch (const node::BlockTemplateSizeError& error) {
+            throw JSONRPCError(RPC_INVALID_PARAMETER, error.what());
+        }
         CHECK_NONFATAL(block_template);
 
 

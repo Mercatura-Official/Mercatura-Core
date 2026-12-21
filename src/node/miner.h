@@ -17,6 +17,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 
 #include <boost/multi_index/identity.hpp>
 #include <boost/multi_index/indexed_by.hpp>
@@ -141,6 +142,15 @@ void RegenerateCommitments(CBlock& block, ChainstateManager& chainman);
 
 /** Apply block creation options from ArgsManager to BlockAssembler options. */
 void ApplyArgsManOptions(const ArgsManager& gArgs, BlockAssembler::Options& options);
+
+class BlockTemplateSizeError : public std::runtime_error
+{
+public:
+    using std::runtime_error::runtime_error;
+};
+
+/** Validate the reservation against a serialized-byte ceiling. */
+void CheckBlockTemplateSize(uint64_t maximum, uint64_t reserved);
 
 /**
  * Return the effective serialized-byte ceiling for a block template at height.

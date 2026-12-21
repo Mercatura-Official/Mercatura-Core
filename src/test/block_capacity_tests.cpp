@@ -428,6 +428,29 @@ BOOST_FIXTURE_TEST_CASE(network_capacity_schedules, BasicTestingSetup)
     }
 }
 
+BOOST_FIXTURE_TEST_CASE(template_reservation_validation, BasicTestingSetup)
+{
+    const auto chain{CreateChainParams(m_args, ChainType::TESTNET)};
+    const auto& params{chain->GetConsensus()};
+    constexpr int transition{8'000};
+    node::BlockAssembler::Options options;
+    options.nBlockMaxSize = 1999;
+    BOOST_CHECK_THROW(node::GetBlockTemplateMaxCapacityBytes(params, transition, options), node::BlockTemplateSizeError);
+    options.nBlockMaxSize = 2000;
+    BOOST_CHECK_EQUAL(node::GetBlockTemplateMaxCapacityBytes(params, transition, options), 2000U);
+    options.nBlockMaxSize = 500;
+    options.block_reserved_size = 499;
+    BOOST_CHECK_THROW(node::GetBlockTemplateMaxCapacityBytes(params, transition, options), node::BlockTemplateSizeError);
+    options.block_reserved_size = 500;
+    BOOST_CHECK_EQUAL(node::GetBlockTemplateMaxCapacityBytes(params, transition, options), 500U);
+
+    options.nBlockMaxSize.reset();
+    options.block_reserved_size = 1'048'577;
+    BOOST_CHECK_THROW(node::GetBlockTemplateMaxCapacityBytes(params, transition - 1, options), node::BlockTemplateSizeError);
+    BOOST_CHECK_EQUAL(node::GetBlockTemplateMaxCapacityBytes(params, transition, options), 4'194'304U);
+    BOOST_CHECK_THROW(node::GetBlockTemplateMaxCapacityBytes(params, transition - 1, options), node::BlockTemplateSizeError);
+}
+
 BOOST_FIXTURE_TEST_CASE(public_testnet_activation_and_reorg, BasicTestingSetup)
 {
     const auto chain = CreateChainParams(m_args, ChainType::TESTNET);

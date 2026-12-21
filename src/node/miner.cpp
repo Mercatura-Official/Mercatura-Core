@@ -80,27 +80,32 @@ void RegenerateCommitments(CBlock& block, ChainstateManager& chainman)
     block.hashMerkleRoot = BlockMerkleRoot(block);
 }
 
-static BlockAssembler::Options ClampOptions(BlockAssembler::Options options)
+void CheckBlockTemplateSize(uint64_t maximum, uint64_t reserved)
 {
-    // Apply the default serialized-byte reservation when the caller left it unset.
-    options.block_reserved_size = std::clamp<size_t>(
-        options.block_reserved_size.value_or(DEFAULT_BLOCK_RESERVED_SIZE),
-        MINIMUM_BLOCK_RESERVED_SIZE,
-        MERCATURA_MAX_BLOCK_CAPACITY_BYTES);
+    if (reserved < MINIMUM_BLOCK_RESERVED_SIZE || reserved > MERCATURA_MAX_BLOCK_CAPACITY_BYTES) {
+        throw BlockTemplateSizeError(strprintf("Block reservation (%u bytes) must be between %u and %u bytes",
+                                               reserved, MINIMUM_BLOCK_RESERVED_SIZE, MERCATURA_MAX_BLOCK_CAPACITY_BYTES));
+    }
+    if (maximum > MERCATURA_MAX_BLOCK_CAPACITY_BYTES) {
+        throw BlockTemplateSizeError(strprintf("Block maximum (%u bytes) exceeds Mercatura's maximum scheduled block capacity (%u bytes)",
+                                               maximum, MERCATURA_MAX_BLOCK_CAPACITY_BYTES));
+    }
+    if (reserved > maximum) {
+        throw BlockTemplateSizeError(strprintf("Block reservation (%u bytes) exceeds the block template maximum (%u bytes)",
+                                               reserved, maximum));
+    }
+}
+
+static BlockAssembler::Options ResolveOptions(BlockAssembler::Options options)
+{
+    options.block_reserved_size = options.block_reserved_size.value_or(DEFAULT_BLOCK_RESERVED_SIZE);
+    CheckBlockTemplateSize(options.nBlockMaxSize.value_or(MERCATURA_MAX_BLOCK_CAPACITY_BYTES),
+                           *options.block_reserved_size);
 
     options.coinbase_output_max_additional_sigops = std::clamp<size_t>(
         options.coinbase_output_max_additional_sigops,
         0,
         MAX_BLOCK_SIGOPS_COST);
-
-    // A configured local maximum is only a miner policy ceiling. Consensus
-    // applies the current height-dependent maximum later in CreateNewBlock().
-    if (options.nBlockMaxSize) {
-        options.nBlockMaxSize = std::clamp<size_t>(
-            *options.nBlockMaxSize,
-            *options.block_reserved_size,
-            MERCATURA_MAX_BLOCK_CAPACITY_BYTES);
-    }
 
     return options;
 }
@@ -109,7 +114,7 @@ BlockAssembler::BlockAssembler(Chainstate& chainstate, const CTxMemPool* mempool
     : chainparams{chainstate.m_chainman.GetParams()},
       m_mempool{options.use_mempool ? mempool : nullptr},
       m_chainstate{chainstate},
-      m_options{ClampOptions(options)}
+      m_options{ResolveOptions(options)}
 {
 }
 
@@ -133,17 +138,12 @@ uint64_t GetBlockTemplateMaxCapacityBytes(
     int height,
     const BlockAssembler::Options& options)
 {
-    const BlockAssembler::Options clamped_options{
-        ClampOptions(options)
-    };
     const uint64_t consensus_capacity{
         GetMaxBlockCapacityBytes(params, height)
     };
-
-    return std::min<uint64_t>(
-        clamped_options.nBlockMaxSize.value_or(
-            consensus_capacity),
-        consensus_capacity);
+    const uint64_t maximum{std::min<uint64_t>(options.nBlockMaxSize.value_or(consensus_capacity), consensus_capacity)};
+    CheckBlockTemplateSize(maximum, options.block_reserved_size.value_or(DEFAULT_BLOCK_RESERVED_SIZE));
+    return maximum;
 }
 
 void BlockAssembler::resetBlock()
