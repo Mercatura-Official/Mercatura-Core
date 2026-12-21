@@ -115,6 +115,13 @@ class MercaturaPQSendReceiveTest(BitcoinTestFramework):
         tx = receiver.gettransaction(txid)
         assert_equal(tx["confirmations"], 1)
 
+        history = receiver.listtransactions("*", 10, 0)
+        assert_equal([row["amount"] for row in history], [Decimal("0.60"), Decimal("0.40")])
+        assert_equal(receiver.listtransactions("*", 1, 0), history[-1:])
+        assert_equal(receiver.listtransactions("*", 1, 1), history[:1])
+        assert_equal(receiver.listtransactions("*", 0, 1), [])
+        assert_equal(receiver.listtransactions("*", 1, 1000000), [])
+
         self.log.info("Mercatura native PQ send/receive passed")
 
 
