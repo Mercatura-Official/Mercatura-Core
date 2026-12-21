@@ -7,7 +7,7 @@
 from decimal import Decimal
 
 from test_framework.test_framework import BitcoinTestFramework
-from test_framework.util import assert_equal
+from test_framework.util import assert_equal, assert_raises_rpc_error
 
 
 class MercaturaPQSendReceiveTest(BitcoinTestFramework):
@@ -70,11 +70,19 @@ class MercaturaPQSendReceiveTest(BitcoinTestFramework):
         assert sender_balance > Decimal("0.00")
         assert_equal(receiver.getbalance(), Decimal("0.00"))
 
-        self.log.info("Sending 1.00 MCA from sender to receiver")
-        txid = sender.sendtoaddress(
-            receiver_address,
-            Decimal("1.00"),
+        self.log.info("Creating separate PQ outputs for the same destination")
+        recipients = [{receiver_address: Decimal("0.40")}, {receiver_address: Decimal("0.60")}]
+        assert_raises_rpc_error(
+            -8, "Ambiguous fee subtraction destination",
+            sender.walletcreatefundedpsbt, [], recipients, 0,
+            {"subtractFeeFromOutputs": [receiver_address]},
         )
+        funded = sender.walletcreatefundedpsbt([], recipients)
+        outputs = node.decodepsbt(funded["psbt"])["tx"]["vout"]
+        assert_equal([out["value"] for out in outputs if out["scriptPubKey"].get("address") == receiver_address],
+                     [Decimal("0.40"), Decimal("0.60")])
+
+        txid = sender.send(recipients)["txid"]
 
         self.log.info(f"Transaction id: {txid}")
 
