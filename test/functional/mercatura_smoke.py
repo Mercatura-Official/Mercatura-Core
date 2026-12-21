@@ -25,6 +25,25 @@ class MercaturaSmokeTest(BitcoinTestFramework):
         assert len(genesis_hash) == 64
 
         self.log.info(f"Mercatura regtest genesis: {genesis_hash}")
+        self.test_maxconnections(node)
+
+    def test_maxconnections(self, node):
+        self.stop_node(0)
+        node.assert_start_raises_init_error(
+            extra_args=["-maxconnections=-1"],
+            expected_msg="Error: -maxconnections must be greater or equal than zero",
+        )
+        with node.assert_debug_log(["Using at most 0 automatic connections"]):
+            self.start_node(0, ["-maxconnections=0", "-listen=0", "-nobind"])
+        self.stop_node(0)
+        with node.assert_debug_log(expected_msgs=[], unexpected_msgs=["the maximum supported"]):
+            self.start_node(0, ["-maxconnections=2000"])
+        self.stop_node(0)
+        for requested, reported in [(2001, 2001), (4294967296, 4294967296), (10**30, 2**63 - 1)]:
+            with node.assert_debug_log([f"Reducing -maxconnections from {reported} to 2000"]):
+                self.start_node(0, [f"-maxconnections={requested}"])
+            self.stop_node(0)
+        self.start_node(0)
 
 
 if __name__ == "__main__":
