@@ -120,11 +120,15 @@ class MercaturaCoinbaseMaturityTest(BitcoinTestFramework):
         assert_equal(first_coin["confirmations"], COINBASE_MATURITY)
         assert first_coin["spendable"]
 
-        txid = miner.sendtoaddress(receiver_address, Decimal("1.00"))
+        # Fix the locktime so the reorg exercises coinbase maturity directly.
+        payment = miner.send([{receiver_address: Decimal("1.00")}], options={"locktime": 0})
+        assert payment["complete"]
+        txid = payment["txid"]
         assert txid in node.getrawmempool()
         node.syncwithvalidationinterfacequeue()
         assert_equal(receiver.getbalances()["mine"]["untrusted_pending"], Decimal("1.00"))
         raw_spend = miner.gettransaction(txid)["hex"]
+        assert_equal(node.decoderawtransaction(raw_spend)["locktime"], 0)
 
         self.log.info("Disconnecting the maturity-boundary block")
         node.invalidateblock(boundary_hash)
