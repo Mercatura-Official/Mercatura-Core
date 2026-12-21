@@ -17,6 +17,7 @@
 #include <boost/test/unit_test.hpp>
 #include <test/util/common.h>
 #include <test/util/logging.h>
+#include <test/util/mining.h>
 #include <test/util/setup_common.h>
 
 using kernel::CBlockFileInfo;
@@ -126,6 +127,50 @@ BOOST_AUTO_TEST_CASE(blockmanager_find_block_pos)
     // add another 8 bytes for the second block's serialization header and we get 293 + 8 = 301
     FlatFilePos actual{blockman.WriteBlock(params->GenesisBlock(), 1)};
     BOOST_CHECK_EQUAL(actual.nPos, STORAGE_HEADER_BYTES + ::GetSerializeSize(TX_WITH_WITNESS(params->GenesisBlock())) + STORAGE_HEADER_BYTES);
+}
+
+BOOST_AUTO_TEST_CASE(pruned_unlinked_blocks_after_restart)
+{
+    const auto params{CreateChainParams(ArgsManager{}, ChainType::REGTEST)};
+    KernelNotifications notifications{Assert(m_node.shutdown_request), m_node.exit_status, *Assert(m_node.warnings)};
+    const BlockManager::Options options{
+        .chainparams = *params,
+        .blocks_dir = m_args.GetBlocksDirPath(),
+        .notifications = notifications,
+        .block_tree_db_params = DBParams{.path = m_args.GetDataDirNet() / "blocks" / "index", .cache_bytes = 0},
+    };
+    const auto blocks{CreateBlockChain(3, *params)};
+    LOCK(cs_main);
+    {
+        BlockManager blockman{*Assert(m_node.shutdown_signal), options};
+        CBlockIndex* best_header{nullptr};
+        auto* genesis{blockman.AddToBlockIndex(params->GenesisBlock(), best_header)};
+        genesis->nTx = params->GenesisBlock().vtx.size();
+        blockman.AddToBlockIndex(*blocks.at(0), best_header); // Header only.
+        auto* pruned{blockman.AddToBlockIndex(*blocks.at(1), best_header)};
+        pruned->nTx = blocks.at(1)->vtx.size();
+        pruned->RaiseValidity(BLOCK_VALID_TRANSACTIONS);
+        auto* retained{blockman.AddToBlockIndex(*blocks.at(2), best_header)};
+        const auto pos{blockman.WriteBlock(*blocks.at(2), retained->nHeight)};
+        BOOST_REQUIRE(!pos.IsNull());
+        retained->nTx = blocks.at(2)->vtx.size();
+        retained->nFile = pos.nFile;
+        retained->nDataPos = pos.nPos;
+        retained->nStatus |= BLOCK_HAVE_DATA;
+        retained->RaiseValidity(BLOCK_VALID_TRANSACTIONS);
+        blockman.WriteBlockIndexDB();
+        blockman.m_block_tree_db->WriteFlag("prunedblockfiles", true);
+    }
+    BlockManager restarted{*Assert(m_node.shutdown_signal), options};
+    BOOST_REQUIRE(restarted.LoadBlockIndexDB(std::nullopt));
+    BOOST_CHECK(restarted.m_have_pruned);
+    const auto* pruned{restarted.LookupBlockIndex(blocks.at(1)->GetHash())};
+    BOOST_REQUIRE(pruned);
+    BOOST_CHECK_EQUAL(pruned->m_chain_tx_count, 0U);
+    BOOST_CHECK(!(pruned->nStatus & BLOCK_HAVE_DATA));
+    BOOST_REQUIRE_EQUAL(restarted.m_blocks_unlinked.size(), 1U);
+    BOOST_CHECK(restarted.m_blocks_unlinked.begin()->first == pruned);
+    BOOST_CHECK(restarted.m_blocks_unlinked.begin()->second->GetBlockHash() == blocks.at(2)->GetHash());
 }
 
 BOOST_FIXTURE_TEST_CASE(blockmanager_scan_unlink_already_pruned_files, TestChain100Setup)
