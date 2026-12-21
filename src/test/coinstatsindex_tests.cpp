@@ -18,6 +18,10 @@ using kernel::ChainstateRole;
 
 struct IndexTestAccess {
     static CBlockLocator ReadDurableLocator(const BaseIndex& index) { return index.GetDB().ReadBestBlock(); }
+    static void Flush(BaseIndex& index, const ChainstateRole& role, const CBlockLocator& locator)
+    {
+        index.ChainStateFlushed(role, locator);
+    }
 };
 
 BOOST_AUTO_TEST_SUITE(coinstatsindex_tests)
@@ -53,6 +57,18 @@ BOOST_FIXTURE_TEST_CASE(index_commit_requires_durable_chainstate, TestChain100Se
     BOOST_CHECK(WITH_LOCK(cs_main, return chainstate.GetLastFlushedBlock()) == next_tip);
     BOOST_REQUIRE(IndexTestAccess::ReadDurableLocator(index).vHave.at(0) == next_tip->GetBlockHash());
     index.Stop();
+
+    // Deliver a flush ahead of the block notification, then deliver only the
+    // connection. The index can commit as soon as it reaches the checkpoint.
+    const auto later_block{CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()))};
+    chainstate.ForceFlushStateToDisk();
+    m_node.validation_signals->SyncWithValidationInterfaceQueue();
+    const auto* checkpoint{WITH_LOCK(cs_main, return chainstate.GetLastFlushedBlock())};
+    BOOST_REQUIRE(checkpoint && checkpoint->GetBlockHash() == later_block.GetHash());
+    IndexTestAccess::Flush(index, role, GetLocator(checkpoint));
+    BOOST_REQUIRE(IndexTestAccess::ReadDurableLocator(index).vHave.at(0) == next_tip->GetBlockHash());
+    ValidationInterfaceTest::BlockConnected(role, index, std::make_shared<const CBlock>(later_block), checkpoint);
+    BOOST_REQUIRE(IndexTestAccess::ReadDurableLocator(index).vHave.at(0) == checkpoint->GetBlockHash());
 }
 
 BOOST_FIXTURE_TEST_CASE(coinstatsindex_initial_sync, TestChain100Setup)
