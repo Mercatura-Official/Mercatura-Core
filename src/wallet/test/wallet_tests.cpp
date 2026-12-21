@@ -1062,7 +1062,7 @@ class ListCoinsTestingSetup : public TestChain100Setup
 public:
     ListCoinsTestingSetup()
     {
-        CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
+        // The initial chain already gives its first coinbase enough depth for a wallet spend in the next block.
         wallet = CreateSyncedWallet(*m_node.chain, WITH_LOCK(Assert(m_node.chainman)->GetMutex(), return m_node.chainman->ActiveChain()), coinbaseKey);
         {
             LOCK(wallet->cs_wallet);
@@ -1588,7 +1588,8 @@ BOOST_FIXTURE_TEST_CASE(mercatura_pq_failed_change_derivation_monotonic, ListCoi
 
 BOOST_FIXTURE_TEST_CASE(ListCoinsTest, ListCoinsTestingSetup)
 {
-    const CAmount coinbase_value{m_coinbase_txns.back()->vout.at(0).nValue};
+    const auto& first_coinbase = m_coinbase_txns.front();
+    const CAmount coinbase_value{first_coinbase->vout.at(0).nValue};
     std::string coinbaseAddress = coinbaseKey.GetPubKey().GetID().ToString();
 
     // Confirm ListCoins initially returns 1 coin grouped under coinbaseKey
@@ -1598,9 +1599,10 @@ BOOST_FIXTURE_TEST_CASE(ListCoinsTest, ListCoinsTestingSetup)
         LOCK(wallet->cs_wallet);
         list = ListCoins(*wallet);
     }
-    BOOST_CHECK_EQUAL(list.size(), 1U);
+    BOOST_REQUIRE_EQUAL(list.size(), 1U);
     BOOST_CHECK_EQUAL(std::get<PKHash>(list.begin()->first).ToString(), coinbaseAddress);
-    BOOST_CHECK_EQUAL(list.begin()->second.size(), 1U);
+    BOOST_REQUIRE_EQUAL(list.begin()->second.size(), 1U);
+    BOOST_CHECK(list.begin()->second.front().outpoint == COutPoint(first_coinbase->GetHash(), 0));
 
     // Check initial balance from one mature coinbase transaction.
     BOOST_CHECK_EQUAL(coinbase_value, WITH_LOCK(wallet->cs_wallet, return AvailableCoins(*wallet).GetTotalAmount()));
