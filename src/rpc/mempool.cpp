@@ -202,6 +202,9 @@ static RPCHelpMan getprivatebroadcastinfo()
                 cursor = PrivateBroadcast::Cursor{*revision, Wtxid::FromUint256(ParseHashV(token.substr(separator + 1), "cursor"))};
             }
 
+            if (request.response_reservation && *request.response_reservation) {
+                throw JSONRPCError(RPC_PRIVATE_BROADCAST_INFO_LIMIT, "Only one private broadcast inspection is allowed in a batch");
+            }
             static std::mutex inspection_mutex;
             auto reservation{std::make_shared<std::unique_lock<std::mutex>>(inspection_mutex, std::try_to_lock)};
             if (!reservation->owns_lock()) {

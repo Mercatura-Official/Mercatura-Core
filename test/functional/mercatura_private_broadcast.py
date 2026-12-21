@@ -74,6 +74,13 @@ class MercaturaPrivateBroadcastTest(BitcoinTestFramework):
             assert_equal(item["attempts_remaining"], 32)
             assert_equal(item["peers"], [])
 
+        first_batch, second_batch = sender.batch([
+            {"jsonrpc": "2.0", "id": item, "method": "getprivatebroadcastinfo", "params": [1]}
+            for item in (1, 2)
+        ])
+        assert_equal(len(first_batch["result"]["transactions"]), 1)
+        assert_equal(second_batch["error"]["code"], -38)
+
         first = sender.getprivatebroadcastinfo(limit=1)
         second = sender.getprivatebroadcastinfo(limit=1, cursor=first["next_cursor"])
         assert "next_cursor" not in second
