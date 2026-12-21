@@ -146,6 +146,21 @@ class Phase2RPCTest(BitcoinTestFramework):
         assert_equal(node.gettxout(point["txid"], point["vout"], True), None)
         assert all(c["txid"] != pending_id for c in receiver.listunspent(0, 9999999, [pending_group], True))
         assert child_id in node.getrawmempool()
+        repeated_group = receiver.getnewmercaweaveaddress()
+        payments = [{repeated_group: Decimal("0.90")}, {destination: Decimal("0.80")},
+                    {repeated_group: Decimal("0.70")}]
+        funded = sender.walletcreatefundedpsbt([], payments, 0,
+                                               {"changePosition": 1, "subtractFeeFromOutputs": [2]})
+        assert_equal(funded["changepos"], 1)
+        outputs = node.decodepsbt(funded["psbt"])["tx"]["vout"]
+        assert_equal([(outputs[i]["scriptPubKey"]["address"], outputs[i]["value"]) for i in (0, 2, 3)],
+                     [(repeated_group, Decimal("0.90")), (destination, Decimal("0.80")),
+                      (repeated_group, Decimal("0.70") - funded["fee"])])
+        signed = sender.walletprocesspsbt(funded["psbt"])
+        assert signed["complete"]
+        final_repeated = node.finalizepsbt(signed["psbt"])
+        assert final_repeated["complete"]
+        assert node.testmempoolaccept([final_repeated["hex"]])[0]["allowed"]
         self.log.info("PHASE2: native/group simulation exact cents; signed join invalidation, fresh mixed signing/finalization, mempool acceptance and mining; receiver=7.00 MCA")
 
 
