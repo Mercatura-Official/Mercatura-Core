@@ -163,10 +163,18 @@ static void QualifyNativeRewards(SoloTestingSetup& fixture)
     // Explicit coin control must also reject immature rewards. Independent
     // consensus rejection is covered by checktxinputs_invalid_transactions_test.
     BOOST_CHECK(!CreateTransaction(*wallet, {recipient}, std::nullopt, control, true));
-    mine(99, 2);
-    BOOST_CHECK_EQUAL(api->getBalances().balance, 0); // Depth 100 remains immature.
+    mine(98, 2);
+    BOOST_CHECK_EQUAL(api->getBalances().balance, 0);
+    BOOST_CHECK(!CreateTransaction(*wallet, {recipient}, std::nullopt, control, true));
     mine(1, 1);
     BOOST_CHECK_EQUAL(api->getBalances().balance, first_reward);
+    mine(1, 1);
+    CBlock second;
+    {
+        LOCK(chainman.GetMutex());
+        BOOST_REQUIRE(chainman.m_blockman.ReadBlock(second, *chainman.ActiveChain()[2]));
+    }
+    BOOST_CHECK_EQUAL(api->getBalances().balance, first_reward + second.vtx[0]->vout[0].nValue);
     auto spend{CreateTransaction(*wallet, {recipient}, std::nullopt, control, true)};
     const std::string spend_error{spend ? std::string{} : util::ErrorString(spend).original};
     BOOST_REQUIRE_MESSAGE(static_cast<bool>(spend), spend_error);
