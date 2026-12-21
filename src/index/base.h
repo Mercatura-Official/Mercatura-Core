@@ -76,6 +76,8 @@ protected:
     };
 
 private:
+    friend struct IndexTestAccess;
+
     /// Whether the index has been initialized or not.
     std::atomic<bool> m_init{false};
     /// Whether the index is in sync with the main chain. The flag is flipped
@@ -89,19 +91,15 @@ private:
 
     /// The last block in the chain that the index is in sync with.
     std::atomic<const CBlockIndex*> m_best_block_index{nullptr};
+    const CBlockIndex* m_committed_block GUARDED_BY(::cs_main){nullptr};
 
     std::thread m_thread_sync;
     CThreadInterrupt m_interrupt;
 
     /// Write the current index state (eg. chain block locator and subclass-specific items) to disk.
-    ///
-    /// Recommendations for error handling:
-    /// If called on a successor of the previous committed best block in the index, the index can
-    /// continue processing without risk of corruption, though the index state will need to catch up
-    /// from further behind on reboot. If the new state is not a successor of the previous state (due
-    /// to a chain reorganization), the index must halt until Commit succeeds or else it could end up
-    /// getting corrupted.
-    bool Commit();
+    /// Skip committing until the index tip is on the durable chainstate ancestry.
+    bool Commit(const CBlockIndex* index_tip);
+    void UpdatePruneLock(const CBlockIndex* index_tip) EXCLUSIVE_LOCKS_REQUIRED(::cs_main);
 
     /// Loop over disconnected blocks and call CustomRemove.
     bool Rewind(const CBlockIndex* current_tip, const CBlockIndex* new_tip);

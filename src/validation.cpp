@@ -3076,7 +3076,7 @@ bool Chainstate::FlushStateToDisk(
     LOCK(cs_main);
     assert(this->CanFlushToDisk());
     std::set<int> setFilesToPrune;
-    bool full_flush_completed = false;
+    const CBlockIndex* flushed_tip{nullptr};
 
     [[maybe_unused]] const size_t coins_count{CoinsTip().GetCacheSize()};
     [[maybe_unused]] const size_t coins_mem_usage{CoinsTip().DynamicMemoryUsage()};
@@ -3175,13 +3175,6 @@ bool Chainstate::FlushStateToDisk(
 
                 m_blockman.WriteBlockIndexDB();
             }
-            // Finally remove any pruned files
-            if (fFlushForPrune) {
-                LOG_TIME_MILLIS_WITH_CATEGORY("unlink pruned files", BCLog::BENCH);
-
-                m_blockman.UnlinkPrunedFiles(setFilesToPrune);
-            }
-
             if (!CoinsTip().GetBestBlock().IsNull()) {
                 // Typical Coin structures on disk are around 48 bytes in size.
                 // Pushing a new one to the database can cause it to be written
@@ -3193,13 +3186,20 @@ bool Chainstate::FlushStateToDisk(
                 }
                 // Flush the chainstate (which may refer to block index entries).
                 empty_cache ? CoinsTip().Flush() : CoinsTip().Sync();
-                full_flush_completed = true;
+                const uint256 durable_hash{CoinsDB().GetBestBlock()};
+                assert(durable_hash == CoinsTip().GetBestBlock());
+                flushed_tip = Assert(m_blockman.LookupBlockIndex(durable_hash));
+                m_last_flushed_block = flushed_tip;
                 TRACEPOINT(utxocache, flush,
                     int64_t{Ticks<std::chrono::microseconds>(NodeClock::now() - nNow)},
                     (uint32_t)mode,
                     (uint64_t)coins_count,
                     (uint64_t)coins_mem_usage,
                     (bool)fFlushForPrune);
+            }
+            if (fFlushForPrune) {
+                LOG_TIME_MILLIS_WITH_CATEGORY("unlink pruned files", BCLog::BENCH);
+                m_blockman.UnlinkPrunedFiles(setFilesToPrune);
             }
         }
 
@@ -3209,10 +3209,9 @@ bool Chainstate::FlushStateToDisk(
             m_next_write = FastRandomContext().rand_uniform_delay(NodeClock::now() + DATABASE_WRITE_INTERVAL_MIN, range);
         }
     }
-    if (full_flush_completed) {
+    if (flushed_tip) {
         if (m_chainman.m_options.signals) {
-            // Update best block in wallet (so we can detect restored wallets).
-            m_chainman.m_options.signals->ChainStateFlushed(this->GetRole(), GetLocator(m_chain.Tip()));
+            m_chainman.m_options.signals->ChainStateFlushed(this->GetRole(), GetLocator(flushed_tip));
         }
 
         if (!m_chainman.m_interrupt && ShouldCompactChainstate(m_chainman.IsInitialBlockDownload())) {
@@ -5248,6 +5247,9 @@ bool Chainstate::LoadChainTip()
     AssertLockHeld(cs_main);
     const CCoinsViewCache& coins_cache = CoinsTip();
     assert(!coins_cache.GetBestBlock().IsNull()); // Never called when the coins view is empty
+    // Startup has already finished replaying any interrupted coins writes.
+    const uint256 durable_hash{CoinsDB().GetBestBlock()};
+    m_last_flushed_block = m_blockman.LookupBlockIndex(durable_hash);
     CBlockIndex* tip = m_chain.Tip();
 
     if (tip && tip->GetBlockHash() == coins_cache.GetBestBlock()) {

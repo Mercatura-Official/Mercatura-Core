@@ -56,15 +56,6 @@ void BaseIndex::FatalErrorf(util::ConstevalFormatString<sizeof...(Args)> fmt, co
     node::AbortNode(m_chain->context()->shutdown_request, m_chain->context()->exit_status, Untranslated(message), m_chain->context()->warnings.get());
 }
 
-CBlockLocator GetLocator(interfaces::Chain& chain, const uint256& block_hash)
-{
-    CBlockLocator locator;
-    bool found = chain.findBlock(block_hash, interfaces::FoundBlock().locator(locator));
-    assert(found);
-    assert(!locator.IsNull());
-    return locator;
-}
-
 BaseIndex::DB::DB(const fs::path& path, size_t n_cache_size, bool f_memory, bool f_wipe, bool f_obfuscate) :
     CDBWrapper{DBParams{
         .path = path,
@@ -120,6 +111,7 @@ bool BaseIndex::Init()
 
     LOCK(cs_main);
     CChain& index_chain = m_chainstate->m_chain;
+    m_committed_block = nullptr;
 
     if (locator.IsNull()) {
         SetBestBlockIndex(nullptr);
@@ -130,6 +122,7 @@ bool BaseIndex::Init()
         if (!locator_index) {
             return InitError(Untranslated(strprintf("best block of %s not found. Please rebuild the index.", GetName())));
         }
+        m_committed_block = locator_index;
         SetBestBlockIndex(locator_index);
     }
 
@@ -212,7 +205,7 @@ void BaseIndex::Sync()
                 // No need to handle errors in Commit. If it fails, the error will be already be
                 // logged. The best way to recover is to continue, as index cannot be corrupted by
                 // a missed commit to disk for an advanced index state.
-                Commit();
+                Commit(pindex);
                 return;
             }
 
@@ -222,7 +215,7 @@ void BaseIndex::Sync()
             if (!pindex_next) {
                 SetBestBlockIndex(pindex);
                 // No need to handle errors in Commit. See rationale above.
-                Commit();
+                Commit(pindex);
 
                 // If pindex is still the chain tip after committing, exit the
                 // sync loop. It is important for cs_main to be locked while
@@ -255,7 +248,7 @@ void BaseIndex::Sync()
                 SetBestBlockIndex(pindex);
                 last_locator_write_time = current_time;
                 // No need to handle errors in Commit. See rationale above.
-                Commit();
+                Commit(pindex);
             }
         }
     }
@@ -267,23 +260,27 @@ void BaseIndex::Sync()
     }
 }
 
-bool BaseIndex::Commit()
+bool BaseIndex::Commit(const CBlockIndex* index_tip)
 {
-    // Don't commit anything if we haven't indexed any block yet
-    // (this could happen if init is interrupted).
-    bool ok = m_best_block_index != nullptr;
-    if (ok) {
-        CDBBatch batch(GetDB());
-        ok = CustomCommit(batch);
-        if (ok) {
-            GetDB().WriteBestBlock(batch, GetLocator(*m_chain, m_best_block_index.load()->GetBlockHash()));
-            GetDB().WriteBatch(batch);
-        }
+    // Keep the persisted coins marker stable through the index write.
+    LOCK(cs_main);
+    if (!index_tip || index_tip == m_committed_block) return true;
+    const CBlockIndex* flushed_tip{m_chainstate->GetLastFlushedBlock()};
+    if (!flushed_tip || flushed_tip->GetAncestor(index_tip->nHeight) != index_tip) {
+        LogDebug(BCLog::COINDB, "Skipping %s commit at height %d, durable chainstate height %d",
+                 GetName(), index_tip->nHeight, flushed_tip ? flushed_tip->nHeight : -1);
+        return true;
     }
-    if (!ok) {
+
+    CDBBatch batch(GetDB());
+    if (!CustomCommit(batch)) {
         LogError("Failed to commit latest %s state", GetName());
         return false;
     }
+    GetDB().WriteBestBlock(batch, GetLocator(index_tip));
+    GetDB().WriteBatch(batch, /*fSync=*/true);
+    m_committed_block = index_tip;
+    UpdatePruneLock(index_tip);
     return true;
 }
 
@@ -369,6 +366,10 @@ void BaseIndex::BlockConnected(const ChainstateRole& role, const std::shared_ptr
 
     // Dispatch block to child class; errors are logged internally and abort the node.
     if (ProcessBlock(pindex, block.get())) {
+        // A flush can arrive before this connection notification. Commit once
+        // indexing reaches that exact checkpoint, even if no other flush follows.
+        const bool reached_checkpoint{WITH_LOCK(cs_main, return m_chainstate->GetLastFlushedBlock() == pindex)};
+        if (reached_checkpoint) Commit(pindex);
         // Setting the best block index is intentionally the last step of this
         // function, so BlockUntilSyncedToCurrentChain callers waiting for the
         // best block index to be updated can rely on the block being fully
@@ -377,7 +378,7 @@ void BaseIndex::BlockConnected(const ChainstateRole& role, const std::shared_ptr
     }
 }
 
-void BaseIndex::ChainStateFlushed(const ChainstateRole& role, const CBlockLocator& locator)
+void BaseIndex::ChainStateFlushed(const ChainstateRole& role, const CBlockLocator&)
 {
     // Ignore events from not fully validated chains to avoid out-of-order indexing.
     if (!role.validated) {
@@ -388,37 +389,10 @@ void BaseIndex::ChainStateFlushed(const ChainstateRole& role, const CBlockLocato
         return;
     }
 
-    const uint256& locator_tip_hash = locator.vHave.front();
-    const CBlockIndex* locator_tip_index;
-    {
-        LOCK(cs_main);
-        locator_tip_index = m_chainstate->m_blockman.LookupBlockIndex(locator_tip_hash);
-    }
-
-    if (!locator_tip_index) {
-        FatalErrorf("First block (hash=%s) in locator was not found",
-                   locator_tip_hash.ToString());
-        return;
-    }
-
-    // This checks that ChainStateFlushed callbacks are received after BlockConnected. The check may fail
-    // immediately after the sync thread catches up and sets m_synced. Consider the case where
-    // there is a reorg and the blocks on the stale branch are in the ValidationInterface queue
-    // backlog even after the sync thread has caught up to the new chain tip. In this unlikely
-    // event, log a warning and let the queue clear.
-    const CBlockIndex* best_block_index = m_best_block_index.load();
-    if (best_block_index->GetAncestor(locator_tip_index->nHeight) != locator_tip_index) {
-        LogWarning("Locator contains block (hash=%s) not on known best "
-                  "chain (tip=%s); not writing index locator",
-                  locator_tip_hash.ToString(),
-                  best_block_index->GetBlockHash().ToString());
-        return;
-    }
-
-    // No need to handle errors in Commit. If it fails, the error will be already be logged. The
-    // best way to recover is to continue, as index cannot be corrupted by a missed commit to disk
-    // for an advanced index state.
-    Commit();
+    // A flush can precede BlockConnected for its tip, and queued locators can
+    // be stale after a reorg. Commit the index's own progress against the
+    // latest durable chainstate ancestry.
+    Commit(m_best_block_index.load());
 }
 
 bool BaseIndex::BlockUntilSyncedToCurrentChain() const
@@ -484,16 +458,21 @@ IndexSummary BaseIndex::GetSummary() const
     return summary;
 }
 
-void BaseIndex::SetBestBlockIndex(const CBlockIndex* block)
+void BaseIndex::UpdatePruneLock(const CBlockIndex* index_tip)
 {
     assert(!m_chainstate->m_blockman.IsPruneMode() || AllowPrune());
+    if (!AllowPrune()) return;
+    // Retain the blocks needed to resume from the on-disk locator after a
+    // crash. During a reorg this includes the path back to the common ancestor.
+    const CBlockIndex* keep{m_committed_block && index_tip ? LastCommonAncestor(m_committed_block, index_tip) : nullptr};
+    node::PruneLockInfo prune_lock;
+    prune_lock.height_first = keep ? keep->nHeight : 0;
+    m_chainstate->m_blockman.UpdatePruneLock(GetName(), prune_lock);
+}
 
-    if (AllowPrune() && block) {
-        node::PruneLockInfo prune_lock;
-        prune_lock.height_first = block->nHeight;
-        WITH_LOCK(::cs_main, m_chainstate->m_blockman.UpdatePruneLock(GetName(), prune_lock));
-    }
-
+void BaseIndex::SetBestBlockIndex(const CBlockIndex* block)
+{
+    WITH_LOCK(::cs_main, UpdatePruneLock(block));
     // Intentionally set m_best_block_index as the last step in this function,
     // after updating prune locks above, and after making any other references
     // to *this, so the BlockUntilSyncedToCurrentChain function (which checks

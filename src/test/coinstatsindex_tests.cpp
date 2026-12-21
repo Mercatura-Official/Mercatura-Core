@@ -7,6 +7,7 @@
 #include <interfaces/chain.h>
 #include <kernel/coinstats.h>
 #include <kernel/types.h>
+#include <script/solver.h>
 #include <test/util/setup_common.h>
 #include <test/util/validation.h>
 #include <validation.h>
@@ -15,7 +16,44 @@
 
 using kernel::ChainstateRole;
 
+struct IndexTestAccess {
+    static CBlockLocator ReadDurableLocator(const BaseIndex& index) { return index.GetDB().ReadBestBlock(); }
+};
+
 BOOST_AUTO_TEST_SUITE(coinstatsindex_tests)
+
+BOOST_FIXTURE_TEST_CASE(index_commit_requires_durable_chainstate, TestChain100Setup)
+{
+    auto& chainstate{m_node.chainman->ActiveChainstate()};
+    const auto old_tip{WITH_LOCK(cs_main, return chainstate.m_chain.Tip())};
+    BOOST_REQUIRE(old_tip);
+    chainstate.ForceFlushStateToDisk();
+    m_node.validation_signals->SyncWithValidationInterfaceQueue();
+
+    CoinStatsIndex index{interfaces::MakeChain(m_node), 1 << 20};
+    BOOST_REQUIRE(index.Init());
+    index.Sync();
+    BOOST_REQUIRE(IndexTestAccess::ReadDurableLocator(index).vHave.at(0) == old_tip->GetBlockHash());
+
+    const auto block{CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()))};
+    m_node.validation_signals->SyncWithValidationInterfaceQueue();
+    const auto next_tip{WITH_LOCK(cs_main, return chainstate.m_chain.Tip())};
+    BOOST_REQUIRE(next_tip && next_tip != old_tip);
+    BOOST_REQUIRE(next_tip->GetBlockHash() == block.GetHash());
+    BOOST_CHECK(WITH_LOCK(cs_main, return chainstate.GetLastFlushedBlock()) == old_tip);
+    BOOST_REQUIRE(index.LookUpStats(*next_tip));
+
+    const auto role{WITH_LOCK(cs_main, return chainstate.GetRole())};
+    m_node.validation_signals->ChainStateFlushed(role, GetLocator(old_tip));
+    m_node.validation_signals->SyncWithValidationInterfaceQueue();
+    BOOST_REQUIRE(IndexTestAccess::ReadDurableLocator(index).vHave.at(0) == old_tip->GetBlockHash());
+
+    chainstate.ForceFlushStateToDisk();
+    m_node.validation_signals->SyncWithValidationInterfaceQueue();
+    BOOST_CHECK(WITH_LOCK(cs_main, return chainstate.GetLastFlushedBlock()) == next_tip);
+    BOOST_REQUIRE(IndexTestAccess::ReadDurableLocator(index).vHave.at(0) == next_tip->GetBlockHash());
+    index.Stop();
+}
 
 BOOST_FIXTURE_TEST_CASE(coinstatsindex_initial_sync, TestChain100Setup)
 {

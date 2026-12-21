@@ -70,13 +70,6 @@ TxoSpenderIndex::TxoSpenderIndex(std::unique_ptr<interfaces::Chain> chain, size_
     }
 }
 
-interfaces::Chain::NotifyOptions TxoSpenderIndex::CustomOptions()
-{
-    interfaces::Chain::NotifyOptions options;
-    options.disconnect_data = true;
-    return options;
-}
-
 static uint64_t CreateKeyPrefix(std::pair<uint64_t, uint64_t> siphash_key, const COutPoint& vout)
 {
     return PresaltedSipHasher(siphash_key.first, siphash_key.second)(vout.hash.ToUint256(), vout.n);
@@ -98,15 +91,6 @@ void TxoSpenderIndex::WriteSpenderInfos(const std::vector<std::pair<COutPoint, C
     m_db->WriteBatch(batch);
 }
 
-
-void TxoSpenderIndex::EraseSpenderInfos(const std::vector<std::pair<COutPoint, CDiskTxPos>>& items)
-{
-    CDBBatch batch(*m_db);
-    for (const auto& [outpoint, pos] : items) {
-        batch.Erase(CreateKey(m_siphash_key, outpoint, pos));
-    }
-    m_db->WriteBatch(batch);
-}
 
 static std::vector<std::pair<COutPoint, CDiskTxPos>> BuildSpenderPositions(const interfaces::BlockInfo& block)
 {
@@ -130,12 +114,6 @@ static std::vector<std::pair<COutPoint, CDiskTxPos>> BuildSpenderPositions(const
 bool TxoSpenderIndex::CustomAppend(const interfaces::BlockInfo& block)
 {
     WriteSpenderInfos(BuildSpenderPositions(block));
-    return true;
-}
-
-bool TxoSpenderIndex::CustomRemove(const interfaces::BlockInfo& block)
-{
-    EraseSpenderInfos(BuildSpenderPositions(block));
     return true;
 }
 
@@ -171,6 +149,14 @@ util::Expected<std::optional<TxoSpender>, std::string> TxoSpenderIndex::FindSpen
     // and return it if it does spend the provided outpoint
     for (it->Seek(std::pair{DB_TXOSPENDERINDEX, prefix}); it->Valid() && it->GetKey(key) && key.hash == prefix; it->Next()) {
         if (const auto spender{ReadTransaction(key.pos)}) {
+            // A rewind can precede the durable chainstate change. Keep the
+            // records so a crash can resume from the old locator, and only
+            // report spends confirmed on the active chain.
+            const bool active{WITH_LOCK(cs_main, {
+                const CBlockIndex* block{m_chainstate->m_blockman.LookupBlockIndex(spender->block_hash)};
+                return block && m_chainstate->m_chain.Contains(block);
+            })};
+            if (!active) continue;
             for (const auto& input : spender->tx->vin) {
                 if (input.prevout == txo) {
                     return std::optional{*spender};

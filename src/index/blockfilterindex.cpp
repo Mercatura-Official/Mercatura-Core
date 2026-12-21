@@ -234,18 +234,9 @@ size_t BlockFilterIndex::WriteFilterToDisk(FlatFilePos& pos, const BlockFilter& 
 
 std::optional<uint256> BlockFilterIndex::ReadFilterHeader(int height, const uint256& expected_block_hash)
 {
-    std::pair<uint256, DBVal> read_out;
-    if (!m_db->Read(index_util::DBHeightKey(height), read_out)) {
-        return std::nullopt;
-    }
-
-    if (read_out.first != expected_block_hash) {
-        LogError("previous block header belongs to unexpected block %s; expected %s",
-                 read_out.first.ToString(), expected_block_hash.ToString());
-        return std::nullopt;
-    }
-
-    return read_out.second.header;
+    DBVal value;
+    if (!index_util::LookUpOne(*m_db, {expected_block_hash, height}, value)) return std::nullopt;
+    return value.header;
 }
 
 bool BlockFilterIndex::CustomAppend(const interfaces::BlockInfo& block)
@@ -286,11 +277,10 @@ bool BlockFilterIndex::CustomRemove(const interfaces::BlockInfo& block)
         return false;
     }
 
-    // The latest filter position gets written in Commit by the call to the BaseIndex::Rewind.
-    // But since this creates new references to the filter, the position should get updated here
-    // atomically as well in case Commit fails.
-    batch.Write(DB_FILTER_POS, m_next_filter_pos);
-    m_db->WriteBatch(batch);
+    // This batch makes the displaced filter reachable by hash across a restart.
+    // Persist the flat-file allocation before publishing those references.
+    if (!CustomCommit(batch)) return false;
+    m_db->WriteBatch(batch, /*fSync=*/true);
 
     // Update cached header to the previous block hash
     m_last_header = *Assert(ReadFilterHeader(block.height - 1, *Assert(block.prev_hash)));
