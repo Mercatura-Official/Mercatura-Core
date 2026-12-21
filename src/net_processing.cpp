@@ -217,8 +217,6 @@ static constexpr uint64_t MAX_MONOLITHIC_BLOCK_MESSAGE_BYTES{
 
 /** The compactblocks version we support. See BIP 152. */
 static constexpr uint64_t CMPCTBLOCKS_VERSION{2};
-/** For private broadcast, send a transaction to this many peers. */
-static constexpr size_t NUM_PRIVATE_BROADCAST_PER_TX{3};
 /** Private broadcast connections must complete within this time. Disconnect the peer if it takes longer. */
 static constexpr auto PRIVATE_BROADCAST_MAX_CONNECTION_LIFETIME{3min};
 
@@ -612,11 +610,27 @@ public:
     bool GetNodeStateStats(NodeId nodeid, CNodeStateStats& stats) const override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     std::vector<node::TxOrphanage::OrphanInfo> GetOrphanTransactions() override EXCLUSIVE_LOCKS_REQUIRED(!m_tx_download_mutex);
     PeerManagerInfo GetInfo() const override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
-    std::vector<PrivateBroadcast::TxBroadcastInfo> GetPrivateBroadcastInfo() const override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
+    PrivateBroadcast::Snapshot GetPrivateBroadcastInfo(std::optional<PrivateBroadcast::Cursor> cursor,
+                                                       size_t limit, bool paginate) const override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     std::vector<CTransactionRef> AbortPrivateBroadcast(const uint256& id) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     void SendPings() override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
     void InitiateTxBroadcastToAll(const Txid& txid, const Wtxid& wtxid) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
-    void InitiateTxBroadcastPrivate(const CTransactionRef& tx) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
+    bool InitiateTxBroadcastPrivate(const CTransactionRef& tx) override EXCLUSIVE_LOCKS_REQUIRED(!m_peer_mutex);
+    bool HasPrivateBroadcastWork() const override { return m_tx_for_private_broadcast.HasScheduledTransactions(); }
+    void PrivateBroadcastDialFailed(const CService& addr) override
+    {
+        m_tx_for_private_broadcast.PickTxForSend(std::nullopt, addr);
+    }
+    void PrivateBroadcastConnected(const CNode& node, std::optional<NodeId> fallback) override
+    {
+        if (fallback) {
+            m_tx_for_private_broadcast.ResumeFallback(*fallback, node.GetId());
+        } else {
+            m_tx_for_private_broadcast.PickTxForSend(node.GetId(), node.addr);
+        }
+    }
+    bool PreparePrivateBroadcastFallback(NodeId node) override { return m_tx_for_private_broadcast.PrepareFallback(node); }
+    void PrivateBroadcastFallbackFailed(NodeId node) override { m_tx_for_private_broadcast.FinishAttempt(node, /*fallback_failed=*/true); }
     void SetBestBlock(int height, std::chrono::seconds time) override
     {
         m_best_height = height;
@@ -1770,17 +1784,18 @@ void PeerManagerImpl::ReattemptPrivateBroadcast(CScheduler& scheduler)
 {
     // Remove stale transactions that are no longer relevant (e.g. already in
     // the mempool or mined) and count the remaining ones.
-    size_t num_for_rebroadcast{0};
+    bool scheduled{false};
     const auto stale_txs = m_tx_for_private_broadcast.GetStale();
     if (!stale_txs.empty()) {
         LOCK(cs_main);
         for (const auto& stale_tx : stale_txs) {
             auto mempool_acceptable = m_chainman.ProcessTransaction(stale_tx, /*test_accept=*/true);
             if (mempool_acceptable.m_result_type == MempoolAcceptResult::ResultType::VALID) {
-                LogDebug(BCLog::PRIVBROADCAST,
-                         "Reattempting broadcast of stale txid=%s wtxid=%s",
-                         stale_tx->GetHash().ToString(), stale_tx->GetWitnessHash().ToString());
-                ++num_for_rebroadcast;
+                if (m_tx_for_private_broadcast.ScheduleRetry(stale_tx)) {
+                    LogDebug(BCLog::PRIVBROADCAST, "Reattempting broadcast of stale txid=%s wtxid=%s",
+                             stale_tx->GetHash().ToString(), stale_tx->GetWitnessHash().ToString());
+                    scheduled = true;
+                }
             } else {
                 LogDebug(BCLog::PRIVBROADCAST, "Giving up broadcast attempts for txid=%s wtxid=%s: %s",
                          stale_tx->GetHash().ToString(), stale_tx->GetWitnessHash().ToString(),
@@ -1789,9 +1804,8 @@ void PeerManagerImpl::ReattemptPrivateBroadcast(CScheduler& scheduler)
             }
         }
 
-        // This could overshoot, but that is ok - we will open some private connections in vain.
-        m_connman.m_private_broadcast.NumToOpenAdd(num_for_rebroadcast);
     }
+    if (scheduled) m_connman.m_private_broadcast.Wake();
 
     const auto delta{2min + FastRandomContext().randrange<std::chrono::milliseconds>(1min)};
     scheduler.scheduleFromNow([&] { ReattemptPrivateBroadcast(scheduler); }, delta);
@@ -1865,12 +1879,7 @@ void PeerManagerImpl::FinalizeNode(const CNode& node)
         LOCK(m_headers_presync_mutex);
         m_headers_presync_stats.erase(nodeid);
     }
-    if (node.IsPrivateBroadcastConn() &&
-        !m_tx_for_private_broadcast.DidNodeConfirmReception(nodeid) &&
-        m_tx_for_private_broadcast.HavePendingTransactions()) {
-
-        m_connman.m_private_broadcast.NumToOpenAdd(1);
-    }
+    if (node.IsPrivateBroadcastConn()) m_tx_for_private_broadcast.FinishAttempt(nodeid);
     LogDebug(BCLog::NET, "Cleared nodestate for peer=%d\n", nodeid);
 }
 
@@ -1981,29 +1990,15 @@ PeerManagerInfo PeerManagerImpl::GetInfo() const
     };
 }
 
-std::vector<PrivateBroadcast::TxBroadcastInfo> PeerManagerImpl::GetPrivateBroadcastInfo() const
+PrivateBroadcast::Snapshot PeerManagerImpl::GetPrivateBroadcastInfo(std::optional<PrivateBroadcast::Cursor> cursor,
+                                                                  size_t limit, bool paginate) const
 {
-    return m_tx_for_private_broadcast.GetBroadcastInfo();
+    return m_tx_for_private_broadcast.GetBroadcastInfo(cursor, limit, paginate);
 }
 
 std::vector<CTransactionRef> PeerManagerImpl::AbortPrivateBroadcast(const uint256& id)
 {
-    const auto snapshot{m_tx_for_private_broadcast.GetBroadcastInfo()};
-    std::vector<CTransactionRef> removed_txs;
-
-    size_t connections_cancelled{0};
-    for (const auto& [tx, _] : snapshot) {
-        if (tx->GetHash().ToUint256() != id && tx->GetWitnessHash().ToUint256() != id) continue;
-        if (const auto peer_acks{m_tx_for_private_broadcast.Remove(tx)}) {
-            removed_txs.push_back(tx);
-            if (NUM_PRIVATE_BROADCAST_PER_TX > *peer_acks) {
-                connections_cancelled += (NUM_PRIVATE_BROADCAST_PER_TX - *peer_acks);
-            }
-        }
-    }
-    m_connman.m_private_broadcast.NumToOpenSub(connections_cancelled);
-
-    return removed_txs;
+    return m_tx_for_private_broadcast.RemoveById(id);
 }
 
 void PeerManagerImpl::AddToCompactExtraTransactions(const CTransactionRef& tx)
@@ -2215,6 +2210,7 @@ void PeerManagerImpl::BlockConnected(
         LOCK(m_tx_download_mutex);
         m_txdownloadman.BlockConnected(pblock);
     }
+    if (!role.historical) m_tx_for_private_broadcast.RemoveConfirmed(*pblock);
 }
 
 void PeerManagerImpl::BlockDisconnected(const std::shared_ptr<const CBlock> &block, const CBlockIndex* pindex)
@@ -2444,15 +2440,15 @@ void PeerManagerImpl::InitiateTxBroadcastToAll(const Txid& txid, const Wtxid& wt
     }
 }
 
-void PeerManagerImpl::InitiateTxBroadcastPrivate(const CTransactionRef& tx)
+bool PeerManagerImpl::InitiateTxBroadcastPrivate(const CTransactionRef& tx)
 {
-    const auto txstr{strprintf("txid=%s, wtxid=%s", tx->GetHash().ToString(), tx->GetWitnessHash().ToString())};
-    if (m_tx_for_private_broadcast.Add(tx)) {
-        LogDebug(BCLog::PRIVBROADCAST, "Requesting %d new connections due to %s", NUM_PRIVATE_BROADCAST_PER_TX, txstr);
-        m_connman.m_private_broadcast.NumToOpenAdd(NUM_PRIVATE_BROADCAST_PER_TX);
-    } else {
-        LogDebug(BCLog::PRIVBROADCAST, "Ignoring unnecessary request to schedule an already scheduled transaction: %s", txstr);
+    const auto result{m_tx_for_private_broadcast.Add(tx)};
+    if (result == PrivateBroadcast::AddResult::QUEUE_FULL) return false;
+    if (result != PrivateBroadcast::AddResult::ALREADY_PRESENT) {
+        LogDebug(BCLog::PRIVBROADCAST, "Scheduled private broadcast for wtxid=%s", tx->GetWitnessHash().ToString());
+        m_connman.m_private_broadcast.Wake();
     }
+    return true;
 }
 
 void PeerManagerImpl::RelayAddress(NodeId originator,
@@ -3922,7 +3918,7 @@ void PeerManagerImpl::PushPrivateBroadcastTx(CNode& node)
 {
     Assume(node.IsPrivateBroadcastConn());
 
-    const auto opt_tx{m_tx_for_private_broadcast.PickTxForSend(node.GetId(), CService{node.addr})};
+    const auto opt_tx{m_tx_for_private_broadcast.GetTxForNode(node.GetId())};
     if (!opt_tx) {
         LogDebug(BCLog::PRIVBROADCAST, "Disconnecting: no more transactions for private broadcast (connected in vain), peer=%d%s", node.GetId(), node.LogIP(fLogIPs));
         node.fDisconnect = true;
@@ -5520,15 +5516,10 @@ void PeerManagerImpl::ProcessMessage(Peer& peer, CNode& pfrom, const std::string
         const uint256& hash = peer.m_wtxid_relay ? wtxid.ToUint256() : txid.ToUint256();
         AddKnownTx(peer, hash);
 
-        if (const auto num_broadcasted{m_tx_for_private_broadcast.Remove(ptx)}) {
+        if (m_tx_for_private_broadcast.Remove(ptx)) {
             LogDebug(BCLog::PRIVBROADCAST, "Received our privately broadcast transaction (txid=%s) from the "
                                            "network from peer=%d%s; stopping private broadcast attempts",
                      txid.ToString(), pfrom.GetId(), pfrom.LogIP(fLogIPs));
-            if (NUM_PRIVATE_BROADCAST_PER_TX > num_broadcasted.value()) {
-                // Not all of the initial NUM_PRIVATE_BROADCAST_PER_TX connections were needed.
-                // Tell CConnman it does not need to start the remaining ones.
-                m_connman.m_private_broadcast.NumToOpenSub(NUM_PRIVATE_BROADCAST_PER_TX - num_broadcasted.value());
-            }
         }
 
         LOCK2(cs_main, m_tx_download_mutex);

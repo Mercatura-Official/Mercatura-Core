@@ -7,6 +7,7 @@
 #define BITCOIN_RPC_REQUEST_H
 
 #include <any>
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -60,6 +61,8 @@ public:
     std::string authUser;
     std::string peerAddr;
     std::any context;
+    /** Optional transport-owned reservation held until this response is serialized. */
+    std::shared_ptr<void>* response_reservation{nullptr};
     JSONRPCVersion m_json_version = JSONRPCVersion::V1_LEGACY;
 
     void parse(const UniValue& valRequest);

@@ -116,7 +116,9 @@ static bool HTTPReq_JSONRPC(const std::any& context, HTTPRequest* req)
         return false;
     }
 
+    std::shared_ptr<void> response_reservation;
     JSONRPCRequest jreq;
+    jreq.response_reservation = &response_reservation;
     jreq.context = context;
     jreq.peerAddr = req->GetPeer().ToStringAddrPort();
     if (!RPCAuthorized(authHeader.second, jreq.authUser)) {

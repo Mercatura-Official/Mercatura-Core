@@ -33,6 +33,7 @@
 #include <util/vector.h>
 
 #include <map>
+#include <mutex>
 #include <string_view>
 #include <utility>
 
@@ -145,8 +146,11 @@ static RPCHelpMan getprivatebroadcastinfo()
 {
     return RPCHelpMan{
         "getprivatebroadcastinfo",
-        "Returns information about transactions that are currently being privately broadcast.\n",
-        {},
+        "Returns information about pending and exhausted private broadcasts. Request pages if the complete response exceeds the inspection budget.\n",
+        {
+            {"limit", RPCArg::Type::NUM, RPCArg::Optional::OMITTED, "Maximum transactions per page (1 to 512). The byte budget may produce a smaller page."},
+            {"cursor", RPCArg::Type::STR, RPCArg::Optional::OMITTED, "Continuation token from the previous page. Restart inspection if the queue changes."},
+        },
         RPCResult{
             RPCResult::Type::OBJ, "", "",
             {
@@ -157,6 +161,9 @@ static RPCHelpMan getprivatebroadcastinfo()
                                 {RPCResult::Type::STR_HEX, "txid", "The transaction hash in hex"},
                                 {RPCResult::Type::STR_HEX, "wtxid", "The transaction witness hash in hex"},
                                 {RPCResult::Type::STR_HEX, "hex", "The serialized, hex-encoded transaction data"},
+                                {RPCResult::Type::NUM_TIME, "time_added", "Enqueue or explicit retry time in seconds since the epoch"},
+                                {RPCResult::Type::STR, "status", "One of queued, in_flight, waiting, or exhausted"},
+                                {RPCResult::Type::NUM, "attempts_remaining", "Remaining automatic attempts, including scheduled attempts"},
                                 {RPCResult::Type::ARR, "peers", "Per-peer send and acknowledgment information for this transaction",
                                     {
                                         {RPCResult::Type::OBJ, "", "",
@@ -168,6 +175,7 @@ static RPCHelpMan getprivatebroadcastinfo()
                                     }},
                             }},
                     }},
+                {RPCResult::Type::STR, "next_cursor", /*optional=*/true, "Pass this token to get the next page"},
             }},
         RPCExamples{
             HelpExampleCli("getprivatebroadcastinfo", "")
@@ -177,14 +185,54 @@ static RPCHelpMan getprivatebroadcastinfo()
         {
             const NodeContext& node{EnsureAnyNodeContext(request.context)};
             const PeerManager& peerman{EnsurePeerman(node)};
-            const auto txs{peerman.GetPrivateBroadcastInfo()};
+            const bool paginate{!request.params[0].isNull() || !request.params[1].isNull()};
+            int64_t limit{PrivateBroadcast::MAX_TRANSACTIONS};
+            if (!request.params[0].isNull()) limit = request.params[0].getInt<int64_t>();
+            if (limit < 1 || limit > static_cast<int64_t>(PrivateBroadcast::MAX_TRANSACTIONS)) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Private broadcast page limit must be between 1 and 512");
+            }
+            std::optional<PrivateBroadcast::Cursor> cursor;
+            if (!request.params[1].isNull()) {
+                const std::string& token{request.params[1].get_str()};
+                const auto separator{token.find(':')};
+                const auto revision{ToIntegral<uint64_t>(std::string_view{token}.substr(0, separator))};
+                if (separator == std::string::npos || !revision) {
+                    throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid private broadcast cursor");
+                }
+                cursor = PrivateBroadcast::Cursor{*revision, Wtxid::FromUint256(ParseHashV(token.substr(separator + 1), "cursor"))};
+            }
+
+            static std::mutex inspection_mutex;
+            auto reservation{std::make_shared<std::unique_lock<std::mutex>>(inspection_mutex, std::try_to_lock)};
+            if (!reservation->owns_lock()) {
+                throw JSONRPCError(RPC_PRIVATE_BROADCAST_INFO_LIMIT, "Private broadcast inspection is busy; retry the request");
+            }
+            const auto snapshot{peerman.GetPrivateBroadcastInfo(cursor, static_cast<size_t>(limit), paginate)};
+            if (snapshot.status == PrivateBroadcast::Snapshot::Status::STALE) {
+                throw JSONRPCError(RPC_INVALID_PARAMETER, "Private broadcast cursor expired; restart inspection");
+            }
+            if (snapshot.status == PrivateBroadcast::Snapshot::Status::TOO_LARGE) {
+                UniValue error{JSONRPCError(RPC_PRIVATE_BROADCAST_INFO_LIMIT, "Private broadcast response exceeds the inspection budget; request pages")};
+                UniValue data{UniValue::VOBJ};
+                data.pushKV("limit", 16);
+                error.pushKV("data", std::move(data));
+                throw error;
+            }
 
             UniValue transactions(UniValue::VARR);
-            for (const auto& tx_info : txs) {
+            for (const auto& tx_info : snapshot.transactions) {
                 UniValue o(UniValue::VOBJ);
                 o.pushKV("txid", tx_info.tx->GetHash().ToString());
                 o.pushKV("wtxid", tx_info.tx->GetWitnessHash().ToString());
                 o.pushKV("hex", EncodeHexTx(*tx_info.tx));
+                o.pushKV("time_added", TicksSinceEpoch<std::chrono::seconds>(tx_info.added));
+                switch (tx_info.state) {
+                case PrivateBroadcast::State::QUEUED: o.pushKV("status", "queued"); break;
+                case PrivateBroadcast::State::IN_FLIGHT: o.pushKV("status", "in_flight"); break;
+                case PrivateBroadcast::State::WAITING: o.pushKV("status", "waiting"); break;
+                case PrivateBroadcast::State::EXHAUSTED: o.pushKV("status", "exhausted"); break;
+                }
+                o.pushKV("attempts_remaining", tx_info.attempts_remaining);
                 UniValue peers(UniValue::VARR);
                 for (const auto& peer : tx_info.peers) {
                     UniValue p(UniValue::VOBJ);
@@ -201,6 +249,12 @@ static RPCHelpMan getprivatebroadcastinfo()
 
             UniValue ret(UniValue::VOBJ);
             ret.pushKV("transactions", std::move(transactions));
+            if (snapshot.next) {
+                ret.pushKV("next_cursor", strprintf("%u:%s", snapshot.next->revision, snapshot.next->after.ToString()));
+            }
+            if (request.response_reservation && !request.IsNotification()) {
+                *request.response_reservation = std::move(reservation);
+            }
             return ret;
         },
     };

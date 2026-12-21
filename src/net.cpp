@@ -1972,14 +1972,21 @@ void CConnman::DisconnectNodes()
                 // the creation of a connection is a blocking operation (up to several seconds),
                 // and we don't want to hold up the socket handler thread for that long.
                 if (network_active && !m_pq_context && pnode->m_transport->ShouldReconnectV1()) {
-                    reconnections_to_add.push_back({
-                        .proxy_override = pnode->m_proxy_override,
-                        .addr_connect = pnode->addr,
-                        .grant = std::move(pnode->grantOutbound),
-                        .destination = pnode->m_dest,
-                        .conn_type = pnode->m_conn_type,
-                        .use_v2transport = false});
-                    LogDebug(BCLog::NET, "retrying with v1 transport protocol for peer=%d\n", pnode->GetId());
+                    std::optional<NodeId> fallback;
+                    if (pnode->IsPrivateBroadcastConn() && m_msgproc->PreparePrivateBroadcastFallback(pnode->GetId())) {
+                        fallback = pnode->GetId();
+                    }
+                    if (!pnode->IsPrivateBroadcastConn() || fallback) {
+                        reconnections_to_add.push_back({
+                            .proxy_override = pnode->m_proxy_override,
+                            .addr_connect = pnode->addr,
+                            .grant = std::move(pnode->grantOutbound),
+                            .destination = pnode->m_dest,
+                            .conn_type = pnode->m_conn_type,
+                            .use_v2transport = false,
+                            .broadcast_fallback = fallback});
+                        LogDebug(BCLog::NET, "retrying with v1 transport protocol for peer=%d\n", pnode->GetId());
+                    }
                 }
 
                 // release outbound grant (if any)
@@ -3073,7 +3080,8 @@ bool CConnman::OpenNetworkConnection(const CAddress& addrConnect,
                                      const char* pszDest,
                                      ConnectionType conn_type,
                                      bool use_v2transport,
-                                     const std::optional<Proxy>& proxy_override)
+                                     const std::optional<Proxy>& proxy_override,
+                                     std::optional<NodeId> broadcast_fallback)
 {
     AssertLockNotHeld(m_unused_i2p_sessions_mutex);
     assert(conn_type != ConnectionType::INBOUND);
@@ -3102,6 +3110,7 @@ bool CConnman::OpenNetworkConnection(const CAddress& addrConnect,
         return false;
     pnode->grantOutbound = std::move(grant_outbound);
 
+    if (pnode->IsPrivateBroadcastConn()) m_msgproc->PrivateBroadcastConnected(*pnode, broadcast_fallback);
     m_msgproc->InitializeNode(*pnode, m_local_services);
     {
         LOCK(m_nodes_mutex);
@@ -3154,30 +3163,10 @@ std::optional<Network> CConnman::PrivateBroadcast::PickNetwork(std::optional<Pro
     return net;
 }
 
-size_t CConnman::PrivateBroadcast::NumToOpen() const
+void CConnman::PrivateBroadcast::Wake()
 {
-    return m_num_to_open;
-}
-
-void CConnman::PrivateBroadcast::NumToOpenAdd(size_t n)
-{
-    m_num_to_open += n;
-    m_num_to_open.notify_all();
-}
-
-size_t CConnman::PrivateBroadcast::NumToOpenSub(size_t n)
-{
-    size_t current_value{m_num_to_open.load()};
-    size_t new_value;
-    do {
-        new_value = current_value > n ? current_value - n : 0;
-    } while (!m_num_to_open.compare_exchange_strong(current_value, new_value));
-    return new_value;
-}
-
-void CConnman::PrivateBroadcast::NumToOpenWait() const
-{
-    m_num_to_open.wait(0);
+    m_work_generation.fetch_add(1);
+    m_work_generation.notify_one();
 }
 
 std::optional<Proxy> CConnman::PrivateBroadcast::ProxyForIPv4or6() const
@@ -3285,13 +3274,17 @@ void CConnman::ThreadPrivateBroadcast()
             continue;
         }
 
-        CountingSemaphoreGrant<> conn_max_grant{m_private_broadcast.m_sem_conn_max}; // Would block if too many are opened.
+        const auto generation{m_private_broadcast.WorkGeneration()};
+        if (!m_msgproc->HasPrivateBroadcastWork()) {
+            if (!m_interrupt_net->interrupted()) m_private_broadcast.WaitForWork(generation);
+            continue;
+        }
 
-        m_private_broadcast.NumToOpenWait();
-
+        CountingSemaphoreGrant<> conn_max_grant{m_private_broadcast.m_sem_conn_max};
         if (m_interrupt_net->interrupted()) {
             break;
         }
+        if (!m_msgproc->HasPrivateBroadcastWork()) continue;
 
         std::optional<Proxy> proxy;
         const std::optional<Network> net{m_private_broadcast.PickNetwork(proxy)};
@@ -3327,16 +3320,11 @@ void CConnman::ThreadPrivateBroadcast()
                                   ConnectionType::PRIVATE_BROADCAST,
                                   use_v2transport,
                                   proxy)) {
-            const size_t remaining{m_private_broadcast.NumToOpenSub(1)};
-            LogDebug(BCLog::PRIVBROADCAST, "Socket connected to %s; remaining connections to open: %d", target_str, remaining);
+            LogDebug(BCLog::PRIVBROADCAST, "Socket connected to %s", target_str);
         } else {
-            const size_t remaining{m_private_broadcast.NumToOpen()};
-            if (remaining == 0) {
-                LogDebug(BCLog::PRIVBROADCAST, "Failed to connect to %s, will not retry, no more connections needed", target_str);
-            } else {
-                LogDebug(BCLog::PRIVBROADCAST, "Failed to connect to %s, will retry to a different address; remaining connections to open: %d", target_str, remaining);
-                m_interrupt_net->sleep_for(100ms); // Prevent busy loop if OpenNetworkConnection() fails fast repeatedly.
-            }
+            m_msgproc->PrivateBroadcastDialFailed(addr);
+            LogDebug(BCLog::PRIVBROADCAST, "Failed to connect to %s", target_str);
+            m_interrupt_net->sleep_for(100ms);
         }
     }
 }
@@ -3689,7 +3677,7 @@ void CConnman::Interrupt()
     }
 
     m_private_broadcast.m_sem_conn_max.release();
-    m_private_broadcast.NumToOpenAdd(1); // Just unblock NumToOpenWait() to be able to continue with shutdown.
+    m_private_broadcast.Wake();
 }
 
 void CConnman::StopThreads()
@@ -4308,7 +4296,7 @@ void CConnman::PerformReconnections()
         }
 
         auto& item = *todo.begin();
-        OpenNetworkConnection(item.addr_connect,
+        const bool connected{OpenNetworkConnection(item.addr_connect,
                               // We only reconnect if the first attempt to connect succeeded at
                               // connection time, but then failed after the CNode object was
                               // created. Since we already know connecting is possible, do not
@@ -4318,7 +4306,9 @@ void CConnman::PerformReconnections()
                               item.destination.empty() ? nullptr : item.destination.c_str(),
                               item.conn_type,
                               item.use_v2transport,
-                              item.proxy_override);
+                              item.proxy_override,
+                              item.broadcast_fallback)};
+        if (!connected && item.broadcast_fallback) m_msgproc->PrivateBroadcastFallbackFailed(*item.broadcast_fallback);
     }
 }
 

@@ -121,7 +121,8 @@ public:
     virtual PeerManagerInfo GetInfo() const = 0;
 
     /** Get info about transactions currently being privately broadcast. */
-    virtual std::vector<PrivateBroadcast::TxBroadcastInfo> GetPrivateBroadcastInfo() const = 0;
+    virtual PrivateBroadcast::Snapshot GetPrivateBroadcastInfo(std::optional<PrivateBroadcast::Cursor> cursor,
+                                                               size_t limit, bool paginate) const = 0;
 
     /**
      * Abort private broadcast attempts for transactions currently being privately broadcast.
@@ -147,7 +148,7 @@ public:
      * Initiate a private transaction broadcast. This is done
      * asynchronously via short-lived connections to peers on privacy networks.
      */
-    virtual void InitiateTxBroadcastPrivate(const CTransactionRef& tx) = 0;
+    virtual bool InitiateTxBroadcastPrivate(const CTransactionRef& tx) = 0;
 
     /** Send ping message to all peers */
     virtual void SendPings() = 0;

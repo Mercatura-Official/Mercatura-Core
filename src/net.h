@@ -1058,6 +1058,12 @@ public:
     /** Handle removal of a peer (clear state) */
     virtual void FinalizeNode(const CNode& node) = 0;
 
+    virtual bool HasPrivateBroadcastWork() const { return false; }
+    virtual void PrivateBroadcastDialFailed(const CService&) {}
+    virtual void PrivateBroadcastConnected(const CNode&, std::optional<NodeId>) {}
+    virtual bool PreparePrivateBroadcastFallback(NodeId) { return false; }
+    virtual void PrivateBroadcastFallbackFailed(NodeId) {}
+
     /**
      * Callback to determine whether the given set of service flags are sufficient
      * for a peer to be "relevant".
@@ -1201,6 +1207,7 @@ public:
      * @param[in] conn_type Type of the connection to open, must not be `ConnectionType::INBOUND`.
      * @param[in] use_v2transport Use P2P encryption, (aka V2 transport, BIP324).
      * @param[in] proxy_override Optional proxy to use and override normal proxy selection.
+     * @param[in] broadcast_fallback ID of the peer whose private broadcast attempt is being resumed.
      * @retval true The connection was opened successfully.
      * @retval false The connection attempt failed.
      */
@@ -1210,7 +1217,8 @@ public:
                                const char* pszDest,
                                ConnectionType conn_type,
                                bool use_v2transport,
-                               const std::optional<Proxy>& proxy_override)
+                               const std::optional<Proxy>& proxy_override,
+                               std::optional<NodeId> broadcast_fallback = std::nullopt)
         EXCLUSIVE_LOCKS_REQUIRED(!m_unused_i2p_sessions_mutex);
 
     /// Group of private broadcast related members.
@@ -1244,26 +1252,10 @@ public:
          */
         std::optional<Network> PickNetwork(std::optional<Proxy>& proxy) const;
 
-        /// Get the pending number of connections to open.
-        size_t NumToOpen() const;
-
-        /**
-         * Increment the number of new connections of type `ConnectionType::PRIVATE_BROADCAST`
-         * to be opened by `CConnman::ThreadPrivateBroadcast()`.
-         * @param[in] n Increment by this number.
-         */
-        void NumToOpenAdd(size_t n);
-
-        /**
-         * Decrement the number of new connections of type `ConnectionType::PRIVATE_BROADCAST`
-         * to be opened by `CConnman::ThreadPrivateBroadcast()`.
-         * @param[in] n Decrement by this number.
-         * @return The number of connections that remain to be opened after the operation.
-         */
-        size_t NumToOpenSub(size_t n);
-
-        /// Wait for the number of needed connections to become greater than 0.
-        void NumToOpenWait() const;
+        /** Wake the connection thread after new work is scheduled or on interrupt. */
+        void Wake();
+        uint64_t WorkGeneration() const { return m_work_generation.load(); }
+        void WaitForWork(uint64_t generation) const { m_work_generation.wait(generation); }
 
     protected:
         /**
@@ -1274,7 +1266,7 @@ public:
         std::optional<Proxy> ProxyForIPv4or6() const;
 
         /// Number of `ConnectionType::PRIVATE_BROADCAST` connections to open.
-        std::atomic_size_t m_num_to_open{0};
+        std::atomic<uint64_t> m_work_generation{0};
 
         friend struct ConnmanTestMsg;
     } m_private_broadcast;
@@ -1815,6 +1807,7 @@ private:
         std::string destination;
         ConnectionType conn_type;
         bool use_v2transport;
+        std::optional<NodeId> broadcast_fallback;
     };
 
     /**
