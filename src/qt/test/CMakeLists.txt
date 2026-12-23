@@ -104,11 +104,15 @@ if(ENABLE_WALLET)
     endif()
   endforeach()
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BUILD_DAEMON)
+    if(qt_lib_type STREQUAL "STATIC_LIBRARY" AND TARGET Qt6::QOffscreenIntegrationPlugin)
+      # The registered PQ mining probes request the offscreen platform.
+      qt6_import_plugins(test_mining_app-qt INCLUDE Qt6::QOffscreenIntegrationPlugin)
+    endif()
     foreach(schedule IN ITEMS v2 transition)
       add_test(NAME test_mining_app-qt-pq-${schedule}
         COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/contrib/devtools/qualify-mercahash.py
           --build-dir ${PROJECT_BINARY_DIR} --mode cpu --schedule ${schedule}
-          --workers 1 --seconds 10 --deadline 180 --offscreen --pq
+          --workers 1 --seconds 10 --deadline 180 --offscreen --pq --validation-threads 1
           --output-parent ${PROJECT_BINARY_DIR}/test/mining-pq)
       set_tests_properties(test_mining_app-qt-pq-${schedule} PROPERTIES
         TIMEOUT 200 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
