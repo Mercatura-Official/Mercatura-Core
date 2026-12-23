@@ -5,6 +5,7 @@
 #define BITCOIN_QT_MININGPAGE_H
 
 #ifndef Q_MOC_RUN
+#include <interfaces/wallet.h>
 #include <mining/cpu_miner.h>
 #include <mining/gpu_power.h>
 #endif
@@ -64,6 +65,7 @@ private:
     QLabel* m_blocks;
     QLabel* m_destination;
     QComboBox* m_payout;
+    interfaces::WalletMiningPreview m_reward_preview;
     QPushButton* m_new_destination;
     QComboBox* m_hardware;
     QCheckBox* m_all_devices;

@@ -256,6 +256,9 @@ private Q_SLOTS:
         auto* addresses{model.getAddressTableModel()};
         QTRY_COMPARE(addresses->cachedLabelForAddress(address), QString{"cached-label"});
         MiningSession session{*node};
+        MiningPage page{&model};
+        page.setClientModel(&client);
+        page.setSession(&session);
         QElapsedTimer clock;
         clock.start();
         std::atomic<bool> entered{false}, released{false};
@@ -292,6 +295,7 @@ private Q_SLOTS:
             // The worker still holds cs_wallet here. Rendering an address
             // label must use the GUI cache so input can continue immediately.
             QCOMPARE(addresses->cachedLabelForAddress(address), QString{"cached-label"});
+            page.setPrivacy(false); // Refresh statistics while cs_wallet is held.
             stop_dispatch = clock.elapsed() - (notified + 100);
             pending_at_stop = model.getTransactionTableModel()->pendingNotificationCount();
             const auto start{clock.elapsed()};
@@ -396,6 +400,8 @@ private Q_SLOTS:
             const auto begin{clock.elapsed()};
             interfaces::WalletTx tx;
             wallet_available = model.wallet().tryGetWalletTx(hash, tx);
+            interfaces::WalletMiningPreview preview;
+            QVERIFY(!model.wallet().tryGetMiningPreview(1, {}, preview));
             valid_index = table->index(0, 0).isValid();
             callback_ms = clock.elapsed() - begin;
             handled = true;

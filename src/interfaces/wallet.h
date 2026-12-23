@@ -21,6 +21,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <type_traits>
@@ -49,6 +50,13 @@ struct WalletContext;
 } // namespace wallet
 
 namespace interfaces {
+
+struct WalletMiningPreview {
+    bool mercaweave_available{false};
+    bool locked{false};
+    std::optional<CTxDestination> destination;
+    std::string error;
+};
 
 class Handler;
 struct WalletAddress;
@@ -100,6 +108,8 @@ public:
     virtual util::Result<CTxDestination> getNewMiningMercaWeaveDestination(const std::string& label) { return util::Error{Untranslated("MercaWeave mining is unsupported")}; }
     virtual bool isMiningMercaWeaveDestination(const CTxDestination&) { return false; }
     virtual bool mercaweaveAvailable() { return false; }
+    //! Read reward presentation without waiting for the chain or wallet locks.
+    virtual bool tryGetMiningPreview(int payout, const std::string& selected, WalletMiningPreview& preview) { return false; }
     virtual util::Result<CTxDestination> getNewMercaWeaveDestination(const std::string&) { return util::Error{Untranslated("MercaWeave is unsupported by this wallet interface")}; }
 
     //! Get public key.

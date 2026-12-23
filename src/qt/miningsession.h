@@ -31,7 +31,7 @@ public:
     void refreshDevices();
     std::optional<mining::GpuDiscovery> gpuDiscovery() const;
     std::optional<GpuDiscoverySnapshot> gpuDiscoverySnapshot() const;
-    static int payoutPreference(interfaces::Wallet& wallet, const QString& key);
+    static int payoutPreference(interfaces::Wallet& wallet, const QString& key, std::optional<bool> v3_available = std::nullopt);
     std::optional<mining::GpuPower> gpuPower(const mining::GpuDevice& device) const { return m_power.Get(device); }
     void stop();
     void walletUnloaded(WalletModel* wallet);

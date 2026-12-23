@@ -326,25 +326,25 @@ void MiningPage::updateStatus()
     const GUIUtil::NotificationTiming timing{"mining_page_status"};
     const mining::MiningStats stats{m_session ? m_session->stats() : mining::MiningStats{}};
     const bool running{stats.busy};
-    const bool v3_available{m_wallet && m_wallet->wallet().mercaweaveAvailable()};
+    const QString reward_key{QStringLiteral("mining/wallet/") + QString::fromStdString(Params().GetConsensus().hashGenesisBlock.ToString()) + "/" + QString::fromStdString(m_wallet ? m_wallet->wallet().getWalletName() : std::string{}) + "/"};
+    const auto saved{QSettings{}.value(reward_key + "address").toString()};
+    bool preview_ready{!m_wallet || m_wallet->wallet().tryGetMiningPreview(m_payout->currentData().toInt(), saved.toStdString(), m_reward_preview)};
+    if (m_wallet && preview_ready) {
+        const int payout{MiningSession::payoutPreference(m_wallet->wallet(), reward_key, m_reward_preview.mercaweave_available)};
+        if (payout != m_payout->currentData().toInt()) {
+            const QSignalBlocker blocker{m_payout};
+            m_payout->setCurrentIndex(m_payout->findData(payout));
+            preview_ready = m_wallet->wallet().tryGetMiningPreview(payout, saved.toStdString(), m_reward_preview);
+        }
+    }
+    if (!m_wallet) m_reward_preview = {};
+    const bool v3_available{m_reward_preview.mercaweave_available};
     auto* payout_model{qobject_cast<QStandardItemModel*>(m_payout->model())};
     payout_model->item(m_payout->findData(2))->setEnabled(v3_available);
     payout_model->item(m_payout->findData(2))->setToolTip(v3_available ? QString{} : tr("Requires active MercaWeave and a supported private-key wallet."));
-    const QString reward_key{QStringLiteral("mining/wallet/") + QString::fromStdString(Params().GetConsensus().hashGenesisBlock.ToString()) + "/" + QString::fromStdString(m_wallet ? m_wallet->wallet().getWalletName() : std::string{}) + "/"};
-    if (m_wallet) {
-        const QSignalBlocker blocker{m_payout};
-        m_payout->setCurrentIndex(m_payout->findData(MiningSession::payoutPreference(m_wallet->wallet(), reward_key)));
-    }
-    const auto saved{QSettings{}.value(reward_key + "address").toString()};
-    QString reward_error;
-    QString preview;
-    if (m_wallet) {
-        auto destination{wallet::GetMiningDestination(m_wallet->wallet(), m_payout->currentData().toInt(), saved.toStdString(), false, false)};
-        if (destination) preview = QString::fromStdString(EncodeDestination(*destination));
-        else if (!saved.isEmpty() || (m_payout->currentData().toInt() == 2 && !v3_available)) reward_error = QString::fromStdString(util::ErrorString(destination).original);
-    }
-
-    if (!reward_error.isEmpty() && !saved.isEmpty() && v3_available && m_wallet->wallet().isLocked())
+    QString reward_error{preview_ready ? QString::fromStdString(m_reward_preview.error) : tr("Wallet is busy; waiting for reward selection validation")};
+    const QString preview{m_reward_preview.destination ? QString::fromStdString(EncodeDestination(*m_reward_preview.destination)) : QString{}};
+    if (!reward_error.isEmpty() && !saved.isEmpty() && v3_available && m_reward_preview.locked)
         reward_error = tr("Use Select Address to unlock and validate the saved reward address");
     // UI preview only. The provider resolves the actual template's parent,
     // and the controller rechecks the version's budget before starting workers.

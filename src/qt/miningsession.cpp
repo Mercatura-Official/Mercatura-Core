@@ -176,7 +176,7 @@ std::optional<MiningSession::GpuDiscoverySnapshot> MiningSession::gpuDiscoverySn
     std::lock_guard lock{m_discovery_mutex}; return m_discovery;
 }
 
-int MiningSession::payoutPreference(interfaces::Wallet& wallet, const QString& key)
+int MiningSession::payoutPreference(interfaces::Wallet& wallet, const QString& key, std::optional<bool> v3_available)
 {
     QSettings settings;
     const auto stable{settings.value(key + "payoutType").toString()};
@@ -184,7 +184,8 @@ int MiningSession::payoutPreference(interfaces::Wallet& wallet, const QString& k
         return stable == "v3" ? 2 : 1;
     // Compatibility only: old integers were 0=Automatic, 1=v2, 2=v3.
     const int legacy{settings.value(key + "payout", 0).toInt()};
-    int payout{wallet.mercaweaveAvailable() ? 2 : 1};
+    const bool available{v3_available ? *v3_available : wallet.mercaweaveAvailable()};
+    int payout{available ? 2 : 1};
     const bool explicit_legacy{legacy == 1 || legacy == 2};
     if (explicit_legacy) payout = legacy;
     else {

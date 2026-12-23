@@ -2,12 +2,11 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
-#include <interfaces/wallet.h>
-
 #include <common/args.h>
 #include <consensus/amount.h>
 #include <interfaces/chain.h>
 #include <interfaces/handler.h>
+#include <interfaces/wallet.h>
 #include <node/types.h>
 #include <policy/fees/block_policy_estimator.h>
 #include <policy/policy.h>
@@ -20,11 +19,13 @@
 #include <util/check.h>
 #include <util/translation.h>
 #include <util/ui_change_type.h>
+#include <validation.h>
 #include <wallet/coincontrol.h>
 #include <wallet/context.h>
 #include <wallet/feebumper.h>
 #include <wallet/fees.h>
 #include <wallet/load.h>
+#include <wallet/mining.h>
 #include <wallet/receive.h>
 #include <wallet/rpc/wallet.h>
 #include <wallet/spend.h>
@@ -181,6 +182,24 @@ public:
         return record && record->purpose == 2;
     }
     bool mercaweaveAvailable() override { return m_wallet->MercaWeaveAvailable(); }
+    bool tryGetMiningPreview(int payout, const std::string& selected, interfaces::WalletMiningPreview& preview) override
+    {
+        TRY_LOCK(cs_main, locked_chain);
+        if (!locked_chain) return false;
+        TRY_LOCK(m_wallet->cs_wallet, locked_wallet);
+        if (!locked_wallet) return false;
+        interfaces::WalletMiningPreview result;
+        result.mercaweave_available = mercaweaveAvailable();
+        result.locked = isLocked();
+        const auto destination{wallet::GetMiningDestination(*this, payout, selected, false, false)};
+        if (destination)
+            result.destination = *destination;
+        else if (!selected.empty() || (payout == 2 && !result.mercaweave_available))
+            result.error = util::ErrorString(destination).original;
+        preview = std::move(result);
+        return true;
+    }
+
     util::Result<CTxDestination> getNewMercaWeaveDestination(const std::string& label) override
     {
         return m_wallet->GetNewPQGroupDestination(label);
