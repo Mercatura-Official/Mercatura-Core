@@ -415,6 +415,13 @@ bool AddressTableModel::removeRows(int row, int count, const QModelIndex &parent
     return true;
 }
 
+QString AddressTableModel::cachedLabelForAddress(const QString& address) const
+{
+    const auto& entries{priv->cachedAddressTable};
+    const auto found{std::lower_bound(entries.cbegin(), entries.cend(), address, AddressTableEntryLessThan{})};
+    return found != entries.cend() && found->address == address ? found->label : QString{};
+}
+
 QString AddressTableModel::labelForAddress(const QString &address) const
 {
     std::string name;

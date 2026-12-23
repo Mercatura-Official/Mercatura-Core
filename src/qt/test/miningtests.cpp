@@ -250,6 +250,11 @@ private Q_SLOTS:
         ClientModel client{*node, &options};
         std::unique_ptr<const PlatformStyle> style{PlatformStyle::instantiate("other")};
         WalletModel model{interfaces::MakeWallet(context, wallet), client, style.get()};
+        const auto destination{model.wallet().getNewDestination(OutputType::BECH32M, "cached-label")};
+        QVERIFY(destination);
+        const QString address{QString::fromStdString(EncodeDestination(*destination))};
+        auto* addresses{model.getAddressTableModel()};
+        QTRY_COMPARE(addresses->cachedLabelForAddress(address), QString{"cached-label"});
         MiningSession session{*node};
         QElapsedTimer clock;
         clock.start();
@@ -284,6 +289,9 @@ private Q_SLOTS:
             const auto notified{notification_at.load()};
             if (notified < 0 || clock.elapsed() < notified + 100) return;
             stopper.stop();
+            // The worker still holds cs_wallet here. Rendering an address
+            // label must use the GUI cache so input can continue immediately.
+            QCOMPARE(addresses->cachedLabelForAddress(address), QString{"cached-label"});
             stop_dispatch = clock.elapsed() - (notified + 100);
             pending_at_stop = model.getTransactionTableModel()->pendingNotificationCount();
             const auto start{clock.elapsed()};

@@ -74,6 +74,8 @@ public:
 
     /** Look up label for address in address book, if not found return empty string. */
     QString labelForAddress(const QString &address) const;
+    /** Read the GUI address cache without acquiring the Core wallet lock. */
+    QString cachedLabelForAddress(const QString& address) const;
 
     /** Look up purpose for address in address book, if not found return empty string. */
     std::optional<wallet::AddressPurpose> purposeForAddress(const QString &address) const;
