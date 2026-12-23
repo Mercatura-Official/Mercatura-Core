@@ -21,9 +21,9 @@ from test_framework.util import (
 )
 import time
 
-# The first reward matures after COINBASE_MATURITY blocks. Mercatura's live
-# fixed-point subsidy and PQ wallet replace the inherited 50 BTC/key fixture.
-BLOCKS = COINBASE_MATURITY + 1
+# At this height only the reward at height 1 has reached the Mercatura
+# maturity boundary. Later wallet checks mature the next reward separately.
+BLOCKS = COINBASE_MATURITY
 
 JSON_PARSING_ERROR = 'error: Error parsing JSON: foo'
 BLOCKS_VALUE_OF_ZERO = 'error: the first argument (number of blocks to generate, default: 1) must be an integer value greater than zero'
@@ -86,6 +86,19 @@ class TestBitcoinCli(BitcoinTestFramework):
         out = self.nodes[0].cli('-netinfo').send_cli().splitlines()
         assert out[0].startswith(f"{self.config['environment']['CLIENT_NAME']} client ")
         assert any(re.match(r"^Local services:.+network", line) for line in out)
+
+        self.log.info("Test -netinfo with networking disabled and no peers")
+        assert_equal(self.nodes[0].getnetworkinfo()["version"], 10005)
+        self.nodes[0].setnetworkactive(False)
+        try:
+            assert_equal(self.nodes[0].getconnectioncount(), 0)
+            for level in range(5):
+                report = self.nodes[0].cli('-netinfo', str(level)).send_cli()
+                assert "Local addresses" in report
+                assert "total" in report
+            assert_raises_process_error(1, "invalid -netinfo level argument", self.nodes[0].cli('-netinfo', 'invalid').send_cli)
+        finally:
+            self.nodes[0].setnetworkactive(True)
 
         self.log.info("Test -netinfo local services are moved to header if details are requested")
         det = self.nodes[0].cli('-netinfo', '1').send_cli().splitlines()
