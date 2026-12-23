@@ -39,6 +39,15 @@ class PackagingTests(unittest.TestCase):
         self.assertEqual(result.stdout, "mercatura-1.0.0")
 
 
+@unittest.skipUnless(shutil.which("git"), "Git patch parser unavailable")
+class LibeventPatchTests(unittest.TestCase):
+    def test_vcpkg_patch_syntax(self):
+        for patch in sorted((ROOT / "contrib/vcpkg-ports/libevent").glob("*.patch")):
+            with self.subTest(patch=patch.name):
+                result = subprocess.run(["git", "apply", "--numstat", str(patch)],
+                                        cwd=ROOT, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

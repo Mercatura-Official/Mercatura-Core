@@ -2,7 +2,7 @@ diff --git a/CMakeLists.txt b/CMakeLists.txt
 index 676727f..c83afae 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -1453,7 +1453,7 @@ endif()
+@@ -1453,6 +1453,6 @@ endif()
  #
  
  set(EVENT_INSTALL_CMAKE_DIR
