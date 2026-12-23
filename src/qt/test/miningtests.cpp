@@ -453,11 +453,11 @@ private Q_SLOTS:
         ClientModel client{*node, &options};
         std::unique_ptr<const PlatformStyle> style{PlatformStyle::instantiate("other")};
         WalletModel model{interfaces::MakeWallet(context, wallet), client, style.get()};
+        const QString key{QStringLiteral("mining/wallet/") + QString::fromStdString(Params().GetConsensus().hashGenesisBlock.ToString()) + "/" + QString::fromStdString(model.wallet().getWalletName()) + "/"};
+        QSettings{}.remove(key);
         MiningSession session{*node};
         MiningPage page{&model};
         page.setClientModel(&client); page.setSession(&session);
-        const QString key{QStringLiteral("mining/wallet/") + QString::fromStdString(Params().GetConsensus().hashGenesisBlock.ToString()) + "/" + QString::fromStdString(model.wallet().getWalletName()) + "/"};
-        QSettings{}.remove(key);
         auto* payout{page.findChild<QComboBox*>("miningPayoutType")};
         auto* fresh{page.findChild<QPushButton*>("newMiningDestination")};
         auto* address{page.findChild<QLabel*>("miningDestination")};
