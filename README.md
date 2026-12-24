@@ -3,12 +3,12 @@
 ### Decentralized, scalable, post-quantum digital money.
 
 [![Mainnet](https://img.shields.io/badge/Network-Mainnet_Live-DAA520)](https://explorer.mercaturacore.com/?network=mainnet)
-[![Release](https://img.shields.io/github/v/release/Mercatura-Core/Mercatura-Core)](https://github.com/Mercatura-Core/Mercatura-Core/releases)
+[![Release](https://img.shields.io/badge/Release-v1.0.5-DAA520)](https://git.mercaturacore.com/Mercatura-Core/Mercatura-Core/releases/tag/v1.0.5)
 [![Consensus](https://img.shields.io/badge/Consensus-Proof_of_Work-DAA520)](doc/mainnet-v1.0.0.md)
 [![License](https://img.shields.io/badge/License-MIT-blue)](COPYING)
 
 **[Website](https://mercaturacore.com) |
-[Downloads](https://github.com/Mercatura-Core/Mercatura-Core/releases) |
+[Downloads](https://git.mercaturacore.com/Mercatura-Core/Mercatura-Core/releases) |
 [Block Explorer](https://explorer.mercaturacore.com) |
 [Discord](https://discord.gg/DJbwa9fRT) |
 [X](https://x.com/MercaturaCore) |
@@ -64,11 +64,11 @@ operational, cryptographic or economic risks.
 
 ## Getting Started
 
-**[Download Mercatura Core](https://github.com/Mercatura-Core/Mercatura-Core/releases)**
+**[Download Mercatura Core](https://git.mercaturacore.com/Mercatura-Core/Mercatura-Core/releases)**
 
-**Current release: [Mercatura Core v1.0.4](https://github.com/Mercatura-Core/Mercatura-Core/releases/tag/v1.0.4)**
+**Current release: [Mercatura Core v1.0.5](https://git.mercaturacore.com/Mercatura-Core/Mercatura-Core/releases/tag/v1.0.5)**
 
-Upgrading to v1.0.4 is strongly recommended for users of previous releases.
+Upgrading to v1.0.5 is recommended for existing users. This maintenance release improves wallet-history performance, Qt wallet responsiveness, transaction handling, network reliability and blockchain index durability.
 
 Official release packages are available for:
 
